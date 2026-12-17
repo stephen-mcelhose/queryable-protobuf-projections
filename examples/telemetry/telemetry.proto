@@ -1,0 +1,88 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// TelemetryEvent models a realistic, property-rich enterprise operational record
+// (~38 leaf fields) where only ~12 fields are needed by the hot API read path.
+message TelemetryEvent {
+  // --- Primary key & grouping factors ---
+  string event_id = 1;           // UUID primary key back-pointer
+  string batch_group = 2;        // Grouping key linking related events (e.g., RUN-2026-W10)
+  string group_instance = 3;     // Grammar-constrained pair "G<20b>-I<12b>" (BIJECTIVE)
+  string group_class = 4;        // Derived prefix "G<20b>" (DERIVED: 0 bytes)
+
+  // --- Embedded entity (rich sub-message; only source & id are queried) ---
+  Entity entity = 5;
+
+  // --- Timestamps & lifecycle ---
+  google.protobuf.Timestamp recorded_at = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+  AuditStamp deleted = 9;
+
+  // --- Free-form annotations (queryable by key presence or key=value) ---
+  map<string, string> annotations = 10;
+
+  // --- Repeated heterogeneous readings (split into typed child tables) ---
+  repeated Reading readings = 11;
+
+  // --- Realistic archival / audit / UI / provenance bloat (IGNORED in hot projection) ---
+  string created_by = 12;
+  string updated_by = 13;
+  string ingest_pipeline = 14;
+  string ingest_region = 15;
+  string schema_version = 16;
+  string locale = 17;
+  string timezone = 18;
+  string trace_id = 19;
+  string span_id = 20;
+  string correlation_id = 21;
+  string source_ip = 22;
+  string user_agent = 23;
+  string raw_payload_json = 24;
+  string checksum_sha256 = 25;
+  string legacy_external_id = 26;
+  string compliance_tag = 27;
+}
+
+message Entity {
+  string source = 1;             // Low-cardinality source type (e.g., RACK, EDGE, GATEWAY)
+  string id = 2;                 // Entity identifier (e.g., S-0042)
+  string display_name = 3;       // Archival UI label (IGNORED)
+  string description = 4;        // Long human description (IGNORED)
+  string owner_email = 5;        // Archival contact (IGNORED)
+  string facility_address = 6;   // Archival street address (IGNORED)
+  string hardware_serial = 7;    // Archival hardware ID (IGNORED)
+}
+
+message AuditStamp {
+  string user_id = 1;
+  string reason = 2;
+  google.protobuf.Timestamp at = 3;
+}
+
+message Reading {
+  string metric_code = 1;        // e.g., TEMP_C, HUM_PCT, STATUS, OPS_NOTE
+  string calibrated_by = 2;      // Archival provenance (IGNORED)
+  NumericReading numeric = 3;
+  CategoricalReading categorical = 4;
+  TextReading text = 5;
+}
+
+message NumericReading {
+  float value = 1;               // Primary numeric measurement (NUMERIC f32)
+  string unit = 2;               // Archival display unit (IGNORED)
+  float uncertainty = 3;         // Archival error bar (IGNORED)
+}
+
+message CategoricalReading {
+  string label = 1;              // e.g., OK, WARN, CRIT (BOUNDED)
+  string description = 2;        // Archival explanation (IGNORED)
+}
+
+message TextReading {
+  string note = 1;               // Short operator note for substring search (TEXT_RESIDUAL)
+  string language = 2;           // Archival BCP-47 tag (IGNORED)
+}
