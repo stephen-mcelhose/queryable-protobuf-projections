@@ -418,23 +418,31 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 func renderRunbook(plan projection.CompiledPlan, opts GoGenOptions, fields []activeField, _ string) string {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# Operator Runbook: `%s` (`%s`)\n\n", opts.CLIName, plan.Profile)
-	fmt.Fprintf(&b, "**Goal:** Encode and query `%s` records using the generated `%s` projection (`%d` active columns, `%d` derived, `%d` ignored).\n\n",
+	fmt.Fprintf(&b, "## Goal\n\nEncode and query `%s` records using the generated `%s` projection (`%d` active columns, `%d` derived, `%d` ignored), and verify every projected strategy plus fail-closed rejection on `IGNORED` fields.\n\n",
 		plan.RootShortName, plan.Profile, len(plan.Columns), len(plan.DerivedPaths), len(plan.IgnoredPaths))
 
-	b.WriteString("## Preconditions\n\n")
-	b.WriteString("- Go 1.24+ installed (`go version`).\n")
-	b.WriteString("- Compiled `FileDescriptorSet` (`.pb`), validated `manifest.json`, and input JSON corpus.\n\n")
+	b.WriteString("## Preconditions\n\nComplete every check from this generated directory before Step 1.\n\n")
+	b.WriteString("1. **Go `1.24+`:** Required to run the generated CLI.\n   ```bash\n   go version\n   ```\n   **Expected output:** `go version go1.24` or newer.\n\n")
+	fmt.Fprintf(&b, "2. **Working directory:** Confirm `./cmd/%s` exists in your current directory.\n   ```bash\n   ls -d ./cmd/%s\n   ```\n   **Expected output:** `./cmd/%s`\n\n", opts.CLIName, opts.CLIName, opts.CLIName)
+	b.WriteString("3. **Input artifacts:** Ensure your compiled `FileDescriptorSet` (`<schema.pb>`), validated `<manifest.json>`, and input JSON corpus (`<records.json>`) exist on disk.\n   ```bash\n   ls -lh <schema.pb> <manifest.json> <records.json>\n   ```\n   **Expected output:** Non-empty file sizes for all three paths with exit code `0`.\n\n")
 
-	b.WriteString("## Step 1: Encode Records into a QPP Binary Projection\n\n")
-	fmt.Fprintf(&b, "```bash\ngo run ./cmd/%s encode \\\n  --descriptor <schema.pb> \\\n  --manifest <manifest.json> \\\n  --input <records.json> \\\n  --out out/%s.bin\n```\n\n", opts.CLIName, plan.Profile)
+	b.WriteString("## Steps\n\n")
+	b.WriteString("### Step 1: Encode Records into a QPP Binary Projection\n\n")
+	b.WriteString("**Why:** Compiles the JSON corpus into a self-describing binary projection that requires no `.proto` or protobuf runtime at query time.\n\n")
+	fmt.Fprintf(&b, "```bash\nmkdir -p out\ngo run ./cmd/%s encode \\\n  --descriptor <schema.pb> \\\n  --manifest <manifest.json> \\\n  --input <records.json> \\\n  --out out/%s.bin\n```\n\n", opts.CLIName, plan.Profile)
+	fmt.Fprintf(&b, "**Expected output:**\n```text\nEncoded N=<rows> profile=%s bytes=<bytes> (<B/rec> B/rec) in <ms> ms\n```\n\n", plan.Profile)
+	fmt.Fprintf(&b, "**Verify:** Confirm exit code `0` and `out/%s.bin` exists (`ls -lh out/%s.bin`).\n\n", plan.Profile, plan.Profile)
 
-	b.WriteString("## Step 2: Query Every Projected Strategy\n\n")
+	b.WriteString("### Step 2: Query Every Projected Strategy\n\n")
+	b.WriteString("**Why:** Confirms each active column decodes and filters cleanly via its generated typed CLI flags.\n\n")
 	for _, f := range fields {
 		fmt.Fprintf(&b, "- **`%s` (`%s`):**\n", f.Col.ProtoPath, f.Col.Strategy)
 		switch f.Col.Strategy {
 		case projection.StrategyShreddedMap:
-			fmt.Fprintf(&b, "  ```bash\n  go run ./cmd/%s search --bin out/%s.bin --%s-key <key>\n  go run ./cmd/%s search --bin out/%s.bin --%s <key>=<value>\n  ```\n",
-				opts.CLIName, plan.Profile, f.FlagName, opts.CLIName, plan.Profile, f.FlagName)
+			fmt.Fprintf(&b, "  ```bash\n  go run ./cmd/%s search --bin out/%s.bin --%s-key <key>\n  ```\n",
+				opts.CLIName, plan.Profile, f.FlagName)
+			fmt.Fprintf(&b, "  ```bash\n  go run ./cmd/%s search --bin out/%s.bin --%s <key>=<value>\n  ```\n",
+				opts.CLIName, plan.Profile, f.FlagName)
 		case projection.StrategyTimestamp:
 			fmt.Fprintf(&b, "  ```bash\n  go run ./cmd/%s search --bin out/%s.bin --%s-after 2026-03-01T00:00:00Z --%s-before 2026-03-08T00:00:00Z\n  ```\n",
 				opts.CLIName, plan.Profile, f.FlagName, f.FlagName)
@@ -457,14 +465,26 @@ func renderRunbook(plan projection.CompiledPlan, opts GoGenOptions, fields []act
 				opts.CLIName, plan.Profile, f.FlagName)
 		}
 	}
+	fmt.Fprintf(&b, "\n**Expected output (for each query above):**\n```text\nMatched <matched> / <total> rows in <us> us (decode=<ms> ms, profile=%s)\n  <uuid-1>\n  ...\n```\n\n", plan.Profile)
+	fmt.Fprintf(&b, "**Verify:** Confirm each command exits `0` and prints `profile=%s` with the expected match count.\n", plan.Profile)
 
-	b.WriteString("\n## Step 3: Verify Fail-Closed Protection on `IGNORED` Fields\n\n")
+	b.WriteString("\n### Step 3: Verify Fail-Closed Protection on `IGNORED` Fields\n\n")
+	b.WriteString("**Why:** Ensures queries referencing unprojected fields fail fast instead of silently returning zero matches.\n\n")
 	if len(plan.IgnoredPaths) > 0 {
-		fmt.Fprintf(&b, "```bash\ngo run ./cmd/%s search --bin out/%s.bin --filter '%s = \"test\"'\n```\n",
+		fmt.Fprintf(&b, "```bash\ngo run ./cmd/%s search --bin out/%s.bin --filter '%s = \"test\"'\n```\n\n",
 			opts.CLIName, plan.Profile, plan.IgnoredPaths[0])
-		fmt.Fprintf(&b, "**Expected:** Immediate non-zero exit stating `field %q is not present in projection profile %q (ignored or unknown)`.\n",
+		fmt.Fprintf(&b, "**Expected output:**\n```text\nError: field %q is not present in projection profile %q (ignored or unknown)\n```\n\n",
 			plan.IgnoredPaths[0], plan.Profile)
+		fmt.Fprintf(&b, "**Verify:** Confirm non-zero exit status (`echo $?` prints `1`) and the error names %q.\n", plan.IgnoredPaths[0])
 	}
+
+	b.WriteString("\n## Troubleshooting\n\n")
+	b.WriteString("| Symptom / Error Signal | Cause | Recovery Command |\n")
+	b.WriteString("| :--- | :--- | :--- |\n")
+	fmt.Fprintf(&b, "| `stat ./cmd/%s: no such file or directory` | Running outside the generated output directory. | `cd` into the directory containing `./cmd/%s` and re-run. |\n", opts.CLIName, opts.CLIName)
+	fmt.Fprintf(&b, "| `open out/%s.bin: no such file or directory` | Step 1 was skipped or wrote to a different `--out` path. | Re-run Step 1 to generate `out/%s.bin`. |\n", plan.Profile, plan.Profile)
+	fmt.Fprintf(&b, "| `field ... is not present in projection profile %q` | Query referenced an `IGNORED` or misspelled proto path. | Check `manifest.json` active fields or update the manifest and re-run `qpp gen`. |\n", plan.Profile)
+
 	return b.String()
 }
 

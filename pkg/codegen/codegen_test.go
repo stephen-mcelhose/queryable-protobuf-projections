@@ -75,6 +75,10 @@ func TestGenerateGoAndPython(t *testing.T) {
 	require.Contains(t, goGen.LibraryFile, "func Search(ds *projection.Dataset, flt Filter)")
 	require.Contains(t, goGen.CLIFile, "newSearchCmd()")
 	require.Contains(t, goGen.RunbookFile, "Operator Runbook")
+	require.Contains(t, goGen.RunbookFile, "## Preconditions")
+	require.Contains(t, goGen.RunbookFile, "**Expected output:**")
+	require.Contains(t, goGen.RunbookFile, "**Verify:**")
+	require.Contains(t, goGen.RunbookFile, "## Troubleshooting")
 
 	pyGen, err := GeneratePython(plan, PythonGenOptions{ModuleName: "telemetry_qpp"})
 	require.NoError(t, err)
