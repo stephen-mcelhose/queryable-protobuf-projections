@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+option go_package = "github.com/stephen-mcelhose/queryable-protobuf-projections/examples/grpc-service/gen/telemetryv1;telemetryv1";
+
+// TelemetryService demonstrates dual-mode access patterns for TelemetryEvent:
+//   - BACKEND_QPP: in-process QPP binary projection (~50-200 us) + PK-only SQLite hydration
+//   - BACKEND_SQLITE: normalized relational SQLite tables + secondary indexes
+service TelemetryService {
+  // SearchEvents evaluates a typed filter against the selected backend and
+  // optionally hydrates full 41-field records from the primary-key store.
+  rpc SearchEvents(SearchEventsRequest) returns (SearchEventsResponse);
+
+  // GetEvent fetches a single full 41-field TelemetryEvent JSON payload by primary key.
+  rpc GetEvent(GetEventRequest) returns (GetEventResponse);
+
+  // CompareBackends executes the same typed filter on both QPP and relational SQLite,
+  // returning latencies and bit-exact ID parity status.
+  rpc CompareBackends(CompareBackendsRequest) returns (CompareBackendsResponse);
+}
+
+enum Backend {
+  BACKEND_UNSPECIFIED = 0;
+  BACKEND_QPP = 1;
+  BACKEND_SQLITE = 2;
+}
+
+enum ResponseView {
+  RESPONSE_VIEW_UNSPECIFIED = 0;
+  RESPONSE_VIEW_IDS_ONLY = 1;
+  RESPONSE_VIEW_FULL = 2;
+}
+
+// EventFilter mirrors the 12 active access patterns in telemetry_demo.
+message EventFilter {
+  repeated string event_ids = 1;
+  repeated string batch_groups = 2;
+  repeated string group_instances = 3;
+  repeated string entity_sources = 4;
+  repeated string entity_ids = 5;
+  string recorded_at_after = 6;
+  string recorded_at_before = 7;
+  bool include_deleted = 8;
+  repeated string annotation_keys = 9;
+  map<string, string> annotation_kv = 10;
+  repeated string readings_metric_codes = 11;
+  optional double readings_numeric_value_min = 12;
+  optional double readings_numeric_value_max = 13;
+  repeated string readings_categorical_labels = 14;
+  string readings_text_note_contains = 15;
+}
+
+message SearchEventsRequest {
+  EventFilter filter = 1;
+  Backend backend = 2;
+  ResponseView view = 3;
+  int32 limit = 4;
+}
+
+message SearchEventsResponse {
+  Backend backend = 1;
+  int32 total_matched = 2;
+  repeated string event_ids = 3;
+  // Full 41-field TelemetryEvent JSON records when view == RESPONSE_VIEW_FULL.
+  repeated bytes events_json = 4;
+  double search_micros = 5;
+  double hydrate_micros = 6;
+}
+
+message GetEventRequest {
+  string event_id = 1;
+}
+
+message GetEventResponse {
+  string event_id = 1;
+  bytes event_json = 2;
+}
+
+message CompareBackendsRequest {
+  EventFilter filter = 1;
+  int32 limit = 2;
+}
+
+message BackendSummary {
+  Backend backend = 1;
+  int32 total_matched = 2;
+  double search_micros = 3;
+  repeated string sample_event_ids = 4;
+}
+
+message CompareBackendsResponse {
+  BackendSummary qpp = 1;
+  BackendSummary sqlite = 2;
+  bool parity_exact = 3;
+}
