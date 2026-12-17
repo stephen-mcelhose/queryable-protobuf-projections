@@ -75,7 +75,7 @@ go run ./examples/telemetry/generated/cmd/telemetry-qpp search \
   --filter 'entity.source = "RACK" AND annotations.env = "prod" AND readings.text.note : "spike"'
 ```
 
-See **`examples/telemetry/RUNBOOK.md`** for the complete walkthrough exercising **every single encoding strategy** (`UUID`, `BIJECTIVE`/`DERIVED`, `ENUM`, `BOUNDED`, `TIMESTAMP`, `presence_bit`, `SHREDDED_MAP` key & `k=v`, `NUMERIC`, `TEXT_RESIDUAL`, and fail-closed `IGNORED` rejection) in both Go and Python.
+See **`examples/telemetry/RUNBOOK.md`** for the complete 60-second walkthrough, **`examples/grpc-service/RUNBOOK.md`** for the dual-mode SQLite + gRPC parity & PK-hydration reference service, and **`docs/RUNBOOK_ADOPTION.md`** for the step-by-step guide to adopting `qpp` in an existing protobuf / AIP service (topology selection, access-pattern & cardinality classification, and CI fail-closed gating).
 
 ---
 
