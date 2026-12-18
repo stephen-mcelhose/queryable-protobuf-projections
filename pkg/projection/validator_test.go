@@ -140,7 +140,7 @@ func TestCompilePlan_OptionPassThroughAndPartitioning(t *testing.T) {
 			"locale":                         {Strategy: StrategyIgnored},
 			"deleted":                        {Strategy: StrategyEnum, Mode: "presence_bit"},
 			"labels":                         {Strategy: StrategyShreddedMap},
-			"readings.metric_code":           {Strategy: StrategyBounded, FallbackJSON: "altCode"},
+			"readings.metric_code":           {Strategy: StrategyDictionary, FallbackJSON: "altCode"}, // Tests DICTIONARY alias -> BOUNDED
 			"readings.numeric.value_primary": {Strategy: StrategyNumeric, Precision: "f32", Required: true},
 		},
 	}
@@ -158,6 +158,8 @@ func TestCompilePlan_OptionPassThroughAndPartitioning(t *testing.T) {
 	for _, c := range plan.Columns {
 		colMap[c.ProtoPath] = c
 	}
+
+	require.Equal(t, StrategyBounded, colMap["readings.metric_code"].Strategy, "DICTIONARY should normalize to StrategyBounded")
 
 	// Root column options
 	require.Equal(t, "pair_u32", colMap["group_instance"].Options["codec"])

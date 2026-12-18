@@ -105,7 +105,7 @@ func (pc *planCompiler) recordTaggedField(ctx walkContext, f SchemaField, tag Fi
 		pc.errs = append(pc.errs, err)
 		return
 	}
-	switch tag.Strategy {
+	switch strat := tag.Strategy.Canonical(); strat {
 	case StrategyIgnored:
 		pc.ignored = append(pc.ignored, ctx.protoPrefix)
 	case StrategyDerived:
@@ -114,7 +114,7 @@ func (pc *planCompiler) recordTaggedField(ctx walkContext, f SchemaField, tag Fi
 		pc.columns = append(pc.columns, ColumnSpec{
 			ProtoPath:       ctx.protoPrefix,
 			JSONPath:        ctx.jsonPrefix,
-			Strategy:        tag.Strategy,
+			Strategy:        strat,
 			Options:         fieldTagOptions(tag),
 			RepeatedRoot:    ctx.repeatedRoot,
 			RepeatedJSONKey: ctx.repeatedJSONKey,
