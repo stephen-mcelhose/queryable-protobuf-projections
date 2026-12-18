@@ -2,7 +2,7 @@
 
 ## Goal
 
-Encode and query `TelemetryEvent` records using the generated `telemetry_demo` projection (`12` active columns, `1` derived, `28` ignored), and verify every projected strategy plus fail-closed rejection on `IGNORED` fields.
+Encode and query `TelemetryEvent` records using the generated `telemetry_demo` projection (`12` active columns, `1` derived, `31` ignored), and verify every projected strategy plus fail-closed rejection on `IGNORED` fields.
 
 ## Preconditions
 

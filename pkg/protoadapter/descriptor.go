@@ -3,6 +3,7 @@ package protoadapter
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -11,18 +12,42 @@ import (
 	"github.com/stephen-mcelhose/queryable-protobuf-projections/pkg/projection"
 )
 
+// Complete standard Google Well-Known Types (WKTs) and google.type leaf messages.
 var wellKnownLeafMessages = map[string]struct{}{
-	".google.protobuf.Timestamp":   {},
-	".google.type.Date":            {},
-	".google.protobuf.Struct":      {},
-	".google.protobuf.Value":       {},
-	".google.protobuf.FieldMask":   {},
+	// Core timestamp & duration
+	".google.protobuf.Timestamp": {},
+	".google.protobuf.Duration":  {},
+
+	// Google type extensions
+	".google.type.Date":      {},
+	".google.type.DateTime":  {},
+	".google.type.TimeOfDay": {},
+	".google.type.Interval":  {},
+	".google.type.LatLng":    {},
+	".google.type.Money":     {},
+
+	// Primitive scalar wrappers (treat as atomic nullable scalars)
 	".google.protobuf.StringValue": {},
+	".google.protobuf.Int32Value":  {},
+	".google.protobuf.Int64Value":  {},
+	".google.protobuf.UInt32Value": {},
+	".google.protobuf.UInt64Value": {},
+	".google.protobuf.FloatValue":  {},
+	".google.protobuf.DoubleValue": {},
+	".google.protobuf.BoolValue":   {},
+	".google.protobuf.BytesValue":  {},
+
+	// Dynamic & structural payloads
+	".google.protobuf.Struct":    {},
+	".google.protobuf.Value":     {},
+	".google.protobuf.FieldMask": {},
+	".google.protobuf.Any":       {},
+	".google.protobuf.NullValue": {},
 }
 
-// LoadSchemaTree reads a compiled protobuf FileDescriptorSet (.pb) and translates
-// the requested root message into a pure projection.SchemaTree.
-func LoadSchemaTree(descriptorPath string, rootMessage string) (projection.SchemaTree, error) {
+// LoadSchemaTree reads a compiled protobuf FileDescriptorSet (.pb) from disk
+// and translates the requested root message into a pure projection.SchemaTree.
+func LoadSchemaTree(descriptorPath, rootMessage string) (projection.SchemaTree, error) {
 	if descriptorPath == "" {
 		return projection.SchemaTree{}, fmt.Errorf("descriptorPath must not be empty")
 	}
@@ -38,52 +63,72 @@ func LoadSchemaTree(descriptorPath string, rootMessage string) (projection.Schem
 
 // ParseSchemaTree parses raw serialized FileDescriptorSet bytes into a pure projection.SchemaTree.
 func ParseSchemaTree(raw []byte, rootMessage string) (projection.SchemaTree, error) {
-	var fds descriptorpb.FileDescriptorSet
-	if err := proto.Unmarshal(raw, &fds); err != nil {
-		return projection.SchemaTree{}, fmt.Errorf("unmarshal FileDescriptorSet: %w", err)
+	if rootMessage == "" {
+		return projection.SchemaTree{}, fmt.Errorf("rootMessage must not be empty")
 	}
-	msgs := indexMessages(&fds)
-	rootFull, err := resolveRoot(msgs, rootMessage)
+	index, err := unmarshalAndIndexDescriptors(raw)
 	if err != nil {
 		return projection.SchemaTree{}, err
 	}
-	parts := strings.Split(rootFull, ".")
-	shortName := parts[len(parts)-1]
-	fields := buildFields(msgs, rootFull, map[string]struct{}{rootFull: {}})
-	return projection.SchemaTree{RootShortName: shortName, Fields: fields}, nil
+	rootFull, err := index.resolveRoot(rootMessage)
+	if err != nil {
+		return projection.SchemaTree{}, err
+	}
+	builder := newSchemaTreeBuilder(index)
+	return builder.build(rootFull)
 }
 
-func indexMessages(fds *descriptorpb.FileDescriptorSet) map[string]*descriptorpb.DescriptorProto {
-	msgs := map[string]*descriptorpb.DescriptorProto{}
-	var reg func(pkg string, m *descriptorpb.DescriptorProto, prefix string)
-	reg = func(pkg string, m *descriptorpb.DescriptorProto, prefix string) {
-		full := "." + prefix + m.GetName()
-		if pkg != "" {
-			full = "." + pkg + "." + prefix + m.GetName()
-		}
-		msgs[full] = m
-		for _, nested := range m.GetNestedType() {
-			reg(pkg, nested, prefix+m.GetName()+".")
-		}
+type descriptorIndex struct {
+	messages map[string]*descriptorpb.DescriptorProto
+}
+
+func unmarshalAndIndexDescriptors(raw []byte) (*descriptorIndex, error) {
+	var fds descriptorpb.FileDescriptorSet
+	if err := proto.Unmarshal(raw, &fds); err != nil {
+		return nil, fmt.Errorf("unmarshal FileDescriptorSet: %w", err)
 	}
+	msgs := make(map[string]*descriptorpb.DescriptorProto)
 	for _, f := range fds.GetFile() {
+		pkg := f.GetPackage()
 		for _, m := range f.GetMessageType() {
-			reg(f.GetPackage(), m, "")
+			indexMessageType(msgs, pkg, m, "")
 		}
 	}
-	return msgs
+	return &descriptorIndex{messages: msgs}, nil
 }
 
-func resolveRoot(msgs map[string]*descriptorpb.DescriptorProto, rootMessage string) (string, error) {
-	if _, ok := msgs[rootMessage]; ok {
+func indexMessageType(
+	msgs map[string]*descriptorpb.DescriptorProto,
+	pkg string,
+	m *descriptorpb.DescriptorProto,
+	parentPrefix string,
+) {
+	var full string
+	if parentPrefix != "" {
+		full = parentPrefix + m.GetName()
+	} else if pkg != "" {
+		full = "." + pkg + "." + m.GetName()
+	} else {
+		full = "." + m.GetName()
+	}
+	msgs[full] = m
+
+	childPrefix := full + "."
+	for _, nested := range m.GetNestedType() {
+		indexMessageType(msgs, pkg, nested, childPrefix)
+	}
+}
+
+func (idx *descriptorIndex) resolveRoot(rootMessage string) (string, error) {
+	if _, ok := idx.messages[rootMessage]; ok {
 		return rootMessage, nil
 	}
-	if _, ok := msgs["."+rootMessage]; ok {
+	if _, ok := idx.messages["."+rootMessage]; ok {
 		return "." + rootMessage, nil
 	}
 	suffix := "." + strings.TrimPrefix(rootMessage, ".")
 	var matches []string
-	for k := range msgs {
+	for k := range idx.messages {
 		if strings.HasSuffix(k, suffix) {
 			matches = append(matches, k)
 		}
@@ -92,53 +137,75 @@ func resolveRoot(msgs map[string]*descriptorpb.DescriptorProto, rootMessage stri
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		var v2 []string
-		for _, m := range matches {
-			if strings.Contains(m, ".v2.") {
-				v2 = append(v2, m)
-			}
-		}
-		if len(v2) == 1 {
-			return v2[0], nil
-		}
-		return "", fmt.Errorf("ambiguous root_message %q: matched %d messages", rootMessage, len(matches))
+		sort.Strings(matches)
+		return "", fmt.Errorf("ambiguous root_message %q: matched %d candidate messages: %v", rootMessage, len(matches), matches)
 	}
 	return "", fmt.Errorf("root_message %q not found in FileDescriptorSet", rootMessage)
 }
 
-func buildFields(
-	msgs map[string]*descriptorpb.DescriptorProto,
-	msgFull string,
-	seen map[string]struct{},
-) []projection.SchemaField {
-	msg := msgs[msgFull]
+type schemaTreeBuilder struct {
+	index *descriptorIndex
+}
+
+func newSchemaTreeBuilder(index *descriptorIndex) *schemaTreeBuilder {
+	return &schemaTreeBuilder{index: index}
+}
+
+func (b *schemaTreeBuilder) build(rootFull string) (projection.SchemaTree, error) {
+	msg, ok := b.index.messages[rootFull]
+	if !ok || msg == nil {
+		return projection.SchemaTree{}, fmt.Errorf("root message %q not found in descriptor index", rootFull)
+	}
+	parts := strings.Split(rootFull, ".")
+	shortName := parts[len(parts)-1]
+	seen := map[string]struct{}{rootFull: {}}
+	fields := b.buildFields(rootFull, seen)
+	return projection.SchemaTree{RootShortName: shortName, Fields: fields}, nil
+}
+
+func (b *schemaTreeBuilder) buildFields(msgFull string, seen map[string]struct{}) []projection.SchemaField {
+	msg := b.index.messages[msgFull]
+	if msg == nil {
+		return nil
+	}
 	out := make([]projection.SchemaField, 0, len(msg.GetField()))
 	for _, f := range msg.GetField() {
-		isMsg := f.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
-		sub := msgs[f.GetTypeName()]
-		isMap := isMsg && sub != nil && sub.GetOptions().GetMapEntry()
-		_, isWKT := wellKnownLeafMessages[f.GetTypeName()]
-		_, isRec := seen[f.GetTypeName()]
-		isRep := f.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REPEATED && !isMap
-
-		sf := projection.SchemaField{
-			Name:        f.GetName(),
-			JSONName:    f.GetJsonName(),
-			IsMessage:   isMsg,
-			IsMap:       isMap,
-			IsWellKnown: isMsg && isWKT,
-			IsRepeated:  isRep,
-			IsRecursive: isMsg && isRec,
-		}
-		if isMsg && !isMap && !isWKT && !isRec && sub != nil {
-			nextSeen := make(map[string]struct{}, len(seen)+1)
-			for k := range seen {
-				nextSeen[k] = struct{}{}
-			}
-			nextSeen[f.GetTypeName()] = struct{}{}
-			sf.Children = buildFields(msgs, f.GetTypeName(), nextSeen)
-		}
+		sf := b.buildField(f, seen)
 		out = append(out, sf)
 	}
+	return out
+}
+
+func (b *schemaTreeBuilder) buildField(f *descriptorpb.FieldDescriptorProto, seen map[string]struct{}) projection.SchemaField {
+	isMsg := f.GetType() == descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
+	typeName := f.GetTypeName()
+	sub := b.index.messages[typeName]
+	isMap := isMsg && sub != nil && sub.GetOptions().GetMapEntry()
+	_, isWKT := wellKnownLeafMessages[typeName]
+	_, isRec := seen[typeName]
+	isRep := f.GetLabel() == descriptorpb.FieldDescriptorProto_LABEL_REPEATED && !isMap
+
+	sf := projection.SchemaField{
+		Name:        f.GetName(),
+		JSONName:    f.GetJsonName(),
+		IsMessage:   isMsg,
+		IsMap:       isMap,
+		IsWellKnown: isMsg && isWKT,
+		IsRepeated:  isRep,
+		IsRecursive: isMsg && isRec,
+	}
+	if isMsg && !isMap && !isWKT && !isRec && sub != nil {
+		nextSeen := cloneSeen(seen, typeName)
+		sf.Children = b.buildFields(typeName, nextSeen)
+	}
+	return sf
+}
+
+func cloneSeen(seen map[string]struct{}, next string) map[string]struct{} {
+	out := make(map[string]struct{}, len(seen)+1)
+	for k := range seen {
+		out[k] = struct{}{}
+	}
+	out[next] = struct{}{}
 	return out
 }
