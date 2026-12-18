@@ -110,49 +110,8 @@ func newEncodeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "encode",
 		Short: "Encode JSON/JSONL records into a self-describing QPP binary projection",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if manifestPath == "-" && (inputPath == "" || inputPath == "-") {
-				return fmt.Errorf("--manifest and --input cannot both read from stdin ('-')")
-			}
-			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
-			if err != nil {
-				return err
-			}
-			r, closeFn, err := openInput(cmd, inputPath)
-			if err != nil {
-				return err
-			}
-			defer closeFn()
-			records, err := projection.ReadRecords(r, jsonKey)
-			if err != nil {
-				return err
-			}
-			t0 := time.Now()
-			res, err := projection.Encode(plan, records, codecs.NewDefaultRegistry())
-			if err != nil {
-				return err
-			}
-			encMs := float64(time.Since(t0).Microseconds()) / 1000.0
-			statusOut := cmd.OutOrStdout()
-			if !dryRun && outPath != "" {
-				if outPath == "-" {
-					if _, err := cmd.OutOrStdout().Write(res.Blob); err != nil {
-						return err
-					}
-					statusOut = cmd.ErrOrStderr()
-				} else {
-					if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-						return err
-					}
-					if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
-						return err
-					}
-				}
-			}
-			bPerRec := float64(len(res.Blob)) / float64(max(1, len(records)))
-			fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) encode_ms=%.1f dry_run=%v\n",
-				len(records), plan.Profile, len(res.Blob), bPerRec, encMs, dryRun)
-			return nil
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runEncode(cmd, descPath, manifestPath, inputPath, outPath, rootMsg, jsonKey, dryRun)
 		},
 	}
 	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to FileDescriptorSet (.pb) (required)")
@@ -167,56 +126,66 @@ func newEncodeCmd() *cobra.Command {
 	return cmd
 }
 
+func runEncode(cmd *cobra.Command, descPath, manifestPath, inputPath, outPath, rootMsg, jsonKey string, dryRun bool) error {
+	if manifestPath == "-" && (inputPath == "" || inputPath == "-") {
+		return fmt.Errorf("--manifest and --input cannot both read from stdin ('-')")
+	}
+	plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
+	if err != nil {
+		return err
+	}
+	r, closeFn, err := openInput(cmd, inputPath)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	records, err := projection.ReadRecords(r, jsonKey)
+	if err != nil {
+		return err
+	}
+	t0 := time.Now()
+	res, err := projection.Encode(plan, records, codecs.NewDefaultRegistry())
+	if err != nil {
+		return err
+	}
+	encMs := float64(time.Since(t0).Microseconds()) / 1000.0
+	statusOut, err := writeEncodedOutput(cmd, outPath, dryRun, res.Blob)
+	if err != nil {
+		return err
+	}
+	bPerRec := float64(len(res.Blob)) / float64(max(1, len(records)))
+	fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) encode_ms=%.1f dry_run=%v\n",
+		len(records), plan.Profile, len(res.Blob), bPerRec, encMs, dryRun)
+	return nil
+}
+
+func writeEncodedOutput(cmd *cobra.Command, outPath string, dryRun bool, blob []byte) (io.Writer, error) {
+	if dryRun || outPath == "" {
+		return cmd.OutOrStdout(), nil
+	}
+	if outPath == "-" {
+		if _, err := cmd.OutOrStdout().Write(blob); err != nil {
+			return nil, err
+		}
+		return cmd.ErrOrStderr(), nil
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(outPath, blob, 0o644); err != nil {
+		return nil, err
+	}
+	return cmd.OutOrStdout(), nil
+}
+
 func newSearchCmd() *cobra.Command {
 	var binPath, filterExpr, idCol string
 	var limit int
 	cmd := &cobra.Command{
 		Use:   "search",
 		Short: "Execute an AIP-160 filter query directly against a QPP binary projection",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			r, closeFn, err := openInput(cmd, binPath)
-			if err != nil {
-				return err
-			}
-			defer closeFn()
-			tDec := time.Now()
-			ds, err := projection.DecodeReader(r, codecs.NewDefaultRegistry())
-			if err != nil {
-				return err
-			}
-			decMs := float64(time.Since(tDec).Microseconds()) / 1000.0
-
-			expr, err := aip160.Compile(ds, filterExpr)
-			if err != nil {
-				return err
-			}
-			res, err := projection.Eval(ds, expr)
-			if err != nil {
-				return err
-			}
-			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n",
-				len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
-			if idCol != "" {
-				ids, err := projection.ExtractUUIDs(ds, idCol, res.RowIndices)
-				if err != nil {
-					return err
-				}
-				for i, id := range ids {
-					if i >= limit {
-						break
-					}
-					fmt.Fprintf(out, "  %s\n", id)
-				}
-				return nil
-			}
-			for i, r := range res.RowIndices {
-				if i >= limit {
-					break
-				}
-				fmt.Fprintf(out, "  row=%d\n", r)
-			}
-			return nil
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runSearch(cmd, binPath, filterExpr, idCol, limit)
 		},
 	}
 	cmd.Flags().StringVar(&binPath, "bin", "-", "Path to QPP .bin artifact ('-' for stdin)")
@@ -226,8 +195,70 @@ func newSearchCmd() *cobra.Command {
 	return cmd
 }
 
+func runSearch(cmd *cobra.Command, binPath, filterExpr, idCol string, limit int) error {
+	r, closeFn, err := openInput(cmd, binPath)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	tDec := time.Now()
+	ds, err := projection.DecodeReader(r, codecs.NewDefaultRegistry())
+	if err != nil {
+		return err
+	}
+	decMs := float64(time.Since(tDec).Microseconds()) / 1000.0
+
+	expr, err := aip160.Compile(ds, filterExpr)
+	if err != nil {
+		return err
+	}
+	res, err := projection.Eval(ds, expr)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n",
+		len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
+	return printSearchMatches(out, ds, idCol, res.RowIndices, limit)
+}
+
+func printSearchMatches(out io.Writer, ds *projection.Dataset, idCol string, rows []int, limit int) error {
+	if idCol == "" {
+		for i, r := range rows {
+			if i >= limit {
+				break
+			}
+			fmt.Fprintf(out, "  row=%d\n", r)
+		}
+		return nil
+	}
+	ids, err := projection.ExtractUUIDs(ds, idCol, rows)
+	if err != nil {
+		return err
+	}
+	for i, id := range ids {
+		if i >= limit {
+			break
+		}
+		fmt.Fprintf(out, "  %s\n", id)
+	}
+	return nil
+}
+
+type genFlags struct {
+	descPath     string
+	manifestPath string
+	rootMsg      string
+	lang         string
+	outDir       string
+	pkgName      string
+	importPath   string
+	cliName      string
+	jsonKey      string
+}
+
 func newGenCmd() *cobra.Command {
-	var descPath, manifestPath, rootMsg, lang, outDir, pkgName, importPath, cliName, jsonKey string
+	var f genFlags
 	cmd := &cobra.Command{
 		Use:   "gen",
 		Short: "Generate a protoset-specific library package, thin CLI wrapper, and operator RUNBOOK.md",
@@ -236,88 +267,102 @@ func newGenCmd() *cobra.Command {
 			"    --lang go --out examples/telemetry/generated \\\n" +
 			"    --pkg telemetryqpp --cli telemetry-qpp --json-key events \\\n" +
 			"    --import-path github.com/stephen-mcelhose/queryable-protobuf-projections/examples/telemetry/generated/telemetryqpp",
-		RunE: func(cmd *cobra.Command, args []string) error {
-			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
-			if err != nil {
-				return err
-			}
-			switch lang {
-			case "go":
-				if importPath == "" {
-					return fmt.Errorf("--import-path is required when --lang=go")
-				}
-				gen, err := codegen.GenerateGo(plan, codegen.GoGenOptions{
-					PackageName: pkgName,
-					ImportPath:  importPath,
-					CLIName:     cliName,
-					JSONRootKey: jsonKey,
-				})
-				if err != nil {
-					return err
-				}
-				pkgDir := filepath.Join(outDir, pkgName)
-				cmdDir := filepath.Join(outDir, "cmd", cliName)
-				if err := os.MkdirAll(pkgDir, 0o755); err != nil {
-					return err
-				}
-				if err := os.MkdirAll(cmdDir, 0o755); err != nil {
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(pkgDir, "projection.go"), []byte(gen.LibraryFile), 0o644); err != nil {
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte(gen.CLIFile), 0o644); err != nil {
-					return err
-				}
-				if err := os.WriteFile(filepath.Join(outDir, "RUNBOOK.md"), []byte(gen.RunbookFile), 0o644); err != nil {
-					return err
-				}
-				fmt.Printf("Generated Go library (%s), Cobra CLI (%s), and RUNBOOK.md under %s\n",
-					filepath.Join(pkgDir, "projection.go"), filepath.Join(cmdDir, "main.go"), outDir)
-				return nil
-
-			case "python":
-				mod := pkgName
-				if mod == "" {
-					mod = plan.Profile
-				}
-				gen, err := codegen.GeneratePython(plan, codegen.PythonGenOptions{ModuleName: mod})
-				if err != nil {
-					return err
-				}
-				pyDir := filepath.Join(outDir, "python")
-				if err := os.MkdirAll(pyDir, 0o755); err != nil {
-					return err
-				}
-				libPath := filepath.Join(pyDir, mod+"_projection.py")
-				cliPath := filepath.Join(pyDir, mod+"_cli.py")
-				if err := os.WriteFile(libPath, []byte(gen.LibraryFile), 0o644); err != nil {
-					return err
-				}
-				if err := os.WriteFile(cliPath, []byte(gen.CLIFile), 0o755); err != nil {
-					return err
-				}
-				fmt.Printf("Generated Python library (%s) and stdlib argparse CLI (%s)\n", libPath, cliPath)
-				return nil
-
-			default:
-				return fmt.Errorf("unsupported --lang %q (expected 'go' or 'python')", lang)
-			}
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runGen(cmd, f)
 		},
 	}
-	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to FileDescriptorSet (.pb) (required)")
-	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to ADR-0003 manifest (.json) (required)")
-	cmd.Flags().StringVar(&rootMsg, "root", "", "Optional root message override")
-	cmd.Flags().StringVar(&lang, "lang", "go", "Target language: go | python")
-	cmd.Flags().StringVar(&outDir, "out", "", "Output directory for generated code (required)")
-	cmd.Flags().StringVar(&pkgName, "pkg", "qppgen", "Generated Go package name or Python module prefix")
-	cmd.Flags().StringVar(&importPath, "import-path", "", "Full Go import path of generated library package (required for --lang=go)")
-	cmd.Flags().StringVar(&cliName, "cli", "qpp-tool", "Generated Cobra CLI command/binary name")
-	cmd.Flags().StringVar(&jsonKey, "json-key", "records", "Top-level JSON array key for generated encode command")
+	cmd.Flags().StringVar(&f.descPath, "descriptor", "", "Path to FileDescriptorSet (.pb) (required)")
+	cmd.Flags().StringVar(&f.manifestPath, "manifest", "", "Path to ADR-0003 manifest (.json) (required)")
+	cmd.Flags().StringVar(&f.rootMsg, "root", "", "Optional root message override")
+	cmd.Flags().StringVar(&f.lang, "lang", "go", "Target language: go | python")
+	cmd.Flags().StringVar(&f.outDir, "out", "", "Output directory for generated code (required)")
+	cmd.Flags().StringVar(&f.pkgName, "pkg", "qppgen", "Generated Go package name or Python module prefix")
+	cmd.Flags().StringVar(&f.importPath, "import-path", "", "Full Go import path of generated library package (required for --lang=go)")
+	cmd.Flags().StringVar(&f.cliName, "cli", "qpp-tool", "Generated Cobra CLI command/binary name")
+	cmd.Flags().StringVar(&f.jsonKey, "json-key", "records", "Top-level JSON array key for generated encode command")
 	_ = cmd.MarkFlagRequired("descriptor")
 	_ = cmd.MarkFlagRequired("manifest")
 	_ = cmd.MarkFlagRequired("out")
 	return cmd
+}
+
+func runGen(cmd *cobra.Command, f genFlags) error {
+	plan, err := loadAndCompile(cmd, f.descPath, f.manifestPath, f.rootMsg)
+	if err != nil {
+		return err
+	}
+	switch f.lang {
+	case "go":
+		return runGenGo(plan, f)
+	case "python":
+		return runGenPython(plan, f)
+	default:
+		return fmt.Errorf("unsupported --lang %q (expected 'go' or 'python')", f.lang)
+	}
+}
+
+func runGenGo(plan projection.CompiledPlan, f genFlags) error {
+	if f.importPath == "" {
+		return fmt.Errorf("--import-path is required when --lang=go")
+	}
+	gen, err := codegen.GenerateGo(plan, codegen.GoGenOptions{
+		PackageName: f.pkgName,
+		ImportPath:  f.importPath,
+		CLIName:     f.cliName,
+		JSONRootKey: f.jsonKey,
+	})
+	if err != nil {
+		return err
+	}
+	pkgDir := filepath.Join(f.outDir, f.pkgName)
+	cmdDir := filepath.Join(f.outDir, "cmd", f.cliName)
+	files := []struct {
+		dir  string
+		path string
+		body string
+		mode os.FileMode
+	}{
+		{pkgDir, filepath.Join(pkgDir, "projection.go"), gen.LibraryFile, 0o644},
+		{cmdDir, filepath.Join(cmdDir, "main.go"), gen.CLIFile, 0o644},
+		{f.outDir, filepath.Join(f.outDir, "RUNBOOK.md"), gen.RunbookFile, 0o644},
+	}
+	for _, wf := range files {
+		if err := writeFileWithDir(wf.dir, wf.path, wf.body, wf.mode); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Generated Go library (%s), Cobra CLI (%s), and RUNBOOK.md under %s\n",
+		filepath.Join(pkgDir, "projection.go"), filepath.Join(cmdDir, "main.go"), f.outDir)
+	return nil
+}
+
+func runGenPython(plan projection.CompiledPlan, f genFlags) error {
+	mod := f.pkgName
+	if mod == "" {
+		mod = plan.Profile
+	}
+	gen, err := codegen.GeneratePython(plan, codegen.PythonGenOptions{ModuleName: mod})
+	if err != nil {
+		return err
+	}
+	pyDir := filepath.Join(f.outDir, "python")
+	libPath := filepath.Join(pyDir, mod+"_projection.py")
+	cliPath := filepath.Join(pyDir, mod+"_cli.py")
+	if err := writeFileWithDir(pyDir, libPath, gen.LibraryFile, 0o644); err != nil {
+		return err
+	}
+	if err := writeFileWithDir(pyDir, cliPath, gen.CLIFile, 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("Generated Python library (%s) and stdlib argparse CLI (%s)\n", libPath, cliPath)
+	return nil
+}
+
+func writeFileWithDir(dir, path, body string, mode os.FileMode) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, []byte(body), mode)
 }
 
 func openInput(cmd *cobra.Command, path string) (io.Reader, func(), error) {

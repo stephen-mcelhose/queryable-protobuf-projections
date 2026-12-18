@@ -86,46 +86,59 @@ func buildTemplateData(plan projection.CompiledPlan) templateData {
 	var childOrder []string
 
 	for _, f := range fields {
-		fv := fieldView{
-			ProtoPath: f.Col.ProtoPath,
-			Strategy:  string(f.Col.Strategy),
-			GoName:    f.GoName,
-			FlagName:  f.FlagName,
-			PyName:    toSnake(f.Col.ProtoPath),
-			PyArg:     strings.ReplaceAll(f.FlagName, "-", "_"),
-			Kind:      classifyFieldKind(f),
-			IsChild:   f.IsChild,
-			TableName: f.TableName,
-		}
+		fv := toFieldView(f)
 		data.Fields = append(data.Fields, fv)
-		if fv.IsChild {
-			if _, seen := childMap[fv.TableName]; !seen {
-				childOrder = append(childOrder, fv.TableName)
-			}
-			childMap[fv.TableName] = append(childMap[fv.TableName], fv)
-			if fv.Kind == kindNumeric {
-				data.NumFields = append(data.NumFields, fv)
-			}
-		} else {
-			data.RootFields = append(data.RootFields, fv)
-			if fv.Kind == kindShreddedMap {
-				data.KVFields = append(data.KVFields, fv)
-			}
-		}
+		data.indexField(fv, childMap, &childOrder)
 	}
+	data.ChildTables = buildChildTableViews(childMap, childOrder)
+	return data
+}
 
+func toFieldView(f activeField) fieldView {
+	return fieldView{
+		ProtoPath: f.Col.ProtoPath,
+		Strategy:  string(f.Col.Strategy),
+		GoName:    f.GoName,
+		FlagName:  f.FlagName,
+		PyName:    toSnake(f.Col.ProtoPath),
+		PyArg:     strings.ReplaceAll(f.FlagName, "-", "_"),
+		Kind:      classifyFieldKind(f),
+		IsChild:   f.IsChild,
+		TableName: f.TableName,
+	}
+}
+
+func (d *templateData) indexField(fv fieldView, childMap map[string][]fieldView, childOrder *[]string) {
+	if !fv.IsChild {
+		d.RootFields = append(d.RootFields, fv)
+		if fv.Kind == kindShreddedMap {
+			d.KVFields = append(d.KVFields, fv)
+		}
+		return
+	}
+	if _, seen := childMap[fv.TableName]; !seen {
+		*childOrder = append(*childOrder, fv.TableName)
+	}
+	childMap[fv.TableName] = append(childMap[fv.TableName], fv)
+	if fv.Kind == kindNumeric {
+		d.NumFields = append(d.NumFields, fv)
+	}
+}
+
+func buildChildTableViews(childMap map[string][]fieldView, childOrder []string) []childTableView {
+	var out []childTableView
 	for _, tbl := range childOrder {
 		if !strings.Contains(tbl, ":") {
 			continue
 		}
 		repRoot, _, _ := strings.Cut(tbl, ":")
-		data.ChildTables = append(data.ChildTables, childTableView{
+		out = append(out, childTableView{
 			TableName:    tbl,
 			BranchFields: childMap[tbl],
 			SharedFields: childMap[repRoot],
 		})
 	}
-	return data
+	return out
 }
 
 func classifyFieldKind(f activeField) fieldKind {

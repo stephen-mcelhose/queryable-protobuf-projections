@@ -15,6 +15,18 @@ type walkContext struct {
 	subtableJSONKey string
 }
 
+type planCompiler struct {
+	manifest Manifest
+	reg      *BijectiveRegistry
+	untagged []string
+	errs     []string
+	used     map[string]struct{}
+	columns  []ColumnSpec
+	derived  []string
+	ignored  []string
+	visited  int
+}
+
 // CompilePlan validates a sidecar Manifest against a pure SchemaTree (fail-closed)
 // and emits a CompiledPlan ready for Encode.
 func CompilePlan(tree SchemaTree, manifest Manifest, reg *BijectiveRegistry) (CompiledPlan, error) {
@@ -24,107 +36,108 @@ func CompilePlan(tree SchemaTree, manifest Manifest, reg *BijectiveRegistry) (Co
 	if reg == nil {
 		reg = NewRegistry()
 	}
+	pc := &planCompiler{
+		manifest: manifest,
+		reg:      reg,
+		used:     make(map[string]struct{}, len(manifest.Fields)),
+	}
+	pc.walk(tree.Fields, walkContext{})
+	if err := pc.finalizeErrors(); err != nil {
+		return CompiledPlan{}, err
+	}
+	return CompiledPlan{
+		Profile:            manifest.Profile,
+		RootShortName:      tree.RootShortName,
+		Columns:            pc.columns,
+		DerivedPaths:       pc.derived,
+		IgnoredPaths:       pc.ignored,
+		VisitedProtoFields: pc.visited,
+	}, nil
+}
 
-	var (
-		untagged []string
-		errs     []string
-		used     = make(map[string]struct{}, len(manifest.Fields))
-		columns  []ColumnSpec
-		derived  []string
-		ignored  []string
-		visited  int
-	)
-
-	var walk func(fields []SchemaField, ctx walkContext)
-	walk = func(fields []SchemaField, ctx walkContext) {
-		for _, f := range fields {
-			visited++
-			fpath := f.Name
-			if ctx.protoPrefix != "" {
-				fpath = ctx.protoPrefix + "." + f.Name
-			}
-			jname := f.JSONName
-			if jname == "" {
-				jname = f.Name
-			}
-			jpath := append(append([]string(nil), ctx.jsonPrefix...), jname)
-
-			nextCtx := ctx
-			nextCtx.protoPrefix = fpath
-			nextCtx.jsonPrefix = jpath
-			if f.IsRepeated && !f.IsMap && nextCtx.repeatedRoot == "" {
-				nextCtx.repeatedRoot = fpath
-				nextCtx.repeatedJSONKey = jname
-			}
-			if ctx.repeatedRoot != "" && nextCtx.subtableBranch == "" && f.IsMessage && !f.IsWellKnown && !f.IsMap {
-				nextCtx.subtableBranch = f.Name
-				nextCtx.subtableJSONKey = jname
-			}
-
-			tag, tagged := manifest.Fields[fpath]
-			if tagged {
-				used[fpath] = struct{}{}
-				if err := validateFieldTag(fpath, f, tag, reg); err != nil {
-					errs = append(errs, err.Error())
-					continue
-				}
-				if tag.Strategy == StrategyIgnored {
-					ignored = append(ignored, fpath)
-					continue
-				}
-				if tag.Strategy == StrategyDerived {
-					derived = append(derived, fpath)
-					continue
-				}
-				columns = append(columns, ColumnSpec{
-					ProtoPath:       fpath,
-					JSONPath:        jpath,
-					Strategy:        tag.Strategy,
-					Options:         fieldTagOptions(tag),
-					RepeatedRoot:    nextCtx.repeatedRoot,
-					RepeatedJSONKey: nextCtx.repeatedJSONKey,
-					SubtableBranch:  nextCtx.subtableBranch,
-					SubtableJSONKey: nextCtx.subtableJSONKey,
-					IsMap:           f.IsMap,
-				})
-				continue
-			}
-
-			if f.IsMessage && !f.IsWellKnown && !f.IsMap && !f.IsRecursive {
-				walk(f.Children, nextCtx)
-			} else {
-				untagged = append(untagged, fpath)
-			}
+func (pc *planCompiler) walk(fields []SchemaField, ctx walkContext) {
+	for _, f := range fields {
+		pc.visited++
+		nextCtx := advanceWalkContext(ctx, f)
+		if tag, tagged := pc.manifest.Fields[nextCtx.protoPrefix]; tagged {
+			pc.recordTaggedField(nextCtx, f, tag)
+			continue
+		}
+		if f.IsMessage && !f.IsWellKnown && !f.IsMap && !f.IsRecursive {
+			pc.walk(f.Children, nextCtx)
+		} else {
+			pc.untagged = append(pc.untagged, nextCtx.protoPrefix)
 		}
 	}
+}
 
-	walk(tree.Fields, walkContext{})
+func advanceWalkContext(ctx walkContext, f SchemaField) walkContext {
+	fpath := f.Name
+	if ctx.protoPrefix != "" {
+		fpath = ctx.protoPrefix + "." + f.Name
+	}
+	jname := f.JSONName
+	if jname == "" {
+		jname = f.Name
+	}
+	nextCtx := ctx
+	nextCtx.protoPrefix = fpath
+	nextCtx.jsonPrefix = append(append([]string(nil), ctx.jsonPrefix...), jname)
+	if f.IsRepeated && !f.IsMap && nextCtx.repeatedRoot == "" {
+		nextCtx.repeatedRoot = fpath
+		nextCtx.repeatedJSONKey = jname
+	}
+	if ctx.repeatedRoot != "" && nextCtx.subtableBranch == "" && f.IsMessage && !f.IsWellKnown && !f.IsMap {
+		nextCtx.subtableBranch = f.Name
+		nextCtx.subtableJSONKey = jname
+	}
+	return nextCtx
+}
 
+func (pc *planCompiler) recordTaggedField(ctx walkContext, f SchemaField, tag FieldTag) {
+	pc.used[ctx.protoPrefix] = struct{}{}
+	if err := validateFieldTag(ctx.protoPrefix, f, tag, pc.reg); err != nil {
+		pc.errs = append(pc.errs, err.Error())
+		return
+	}
+	switch tag.Strategy {
+	case StrategyIgnored:
+		pc.ignored = append(pc.ignored, ctx.protoPrefix)
+	case StrategyDerived:
+		pc.derived = append(pc.derived, ctx.protoPrefix)
+	default:
+		pc.columns = append(pc.columns, ColumnSpec{
+			ProtoPath:       ctx.protoPrefix,
+			JSONPath:        ctx.jsonPrefix,
+			Strategy:        tag.Strategy,
+			Options:         fieldTagOptions(tag),
+			RepeatedRoot:    ctx.repeatedRoot,
+			RepeatedJSONKey: ctx.repeatedJSONKey,
+			SubtableBranch:  ctx.subtableBranch,
+			SubtableJSONKey: ctx.subtableJSONKey,
+			IsMap:           f.IsMap,
+		})
+	}
+}
+
+func (pc *planCompiler) finalizeErrors() error {
 	var stale []string
-	for k := range manifest.Fields {
-		if _, ok := used[k]; !ok {
+	for k := range pc.manifest.Fields {
+		if _, ok := pc.used[k]; !ok {
 			stale = append(stale, k)
 		}
 	}
 	sort.Strings(stale)
 	if len(stale) > 0 {
-		errs = append(errs, fmt.Sprintf("manifest contains unknown/unreachable proto paths: %v", stale))
+		pc.errs = append(pc.errs, fmt.Sprintf("manifest contains unknown/unreachable proto paths: %v", stale))
 	}
-	if len(untagged) > 0 {
-		errs = append(errs, fmt.Sprintf("fail-closed violation: %d proto field(s) lack an explicit ADR-0003 EncodingStrategy: %v", len(untagged), untagged))
+	if len(pc.untagged) > 0 {
+		pc.errs = append(pc.errs, fmt.Sprintf("fail-closed violation: %d proto field(s) lack an explicit ADR-0003 EncodingStrategy: %v", len(pc.untagged), pc.untagged))
 	}
-	if len(errs) > 0 {
-		return CompiledPlan{}, fmt.Errorf("%s", strings.Join(errs, "\n"))
+	if len(pc.errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(pc.errs, "\n"))
 	}
-
-	return CompiledPlan{
-		Profile:            manifest.Profile,
-		RootShortName:      tree.RootShortName,
-		Columns:            columns,
-		DerivedPaths:       derived,
-		IgnoredPaths:       ignored,
-		VisitedProtoFields: visited,
-	}, nil
+	return nil
 }
 
 func validateFieldTag(fpath string, f SchemaField, tag FieldTag, reg *BijectiveRegistry) error {

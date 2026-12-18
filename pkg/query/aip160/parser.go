@@ -58,93 +58,110 @@ func Compile(ds *projection.Dataset, filter string) (projection.Expr, error) {
 func lex(input string) ([]token, error) {
 	var toks []token
 	i := 0
-	n := len(input)
-	for i < n {
-		r := rune(input[i])
-		if unicode.IsSpace(r) {
+	for i < len(input) {
+		if unicode.IsSpace(rune(input[i])) {
 			i++
 			continue
 		}
-		switch input[i] {
-		case '(':
-			toks = append(toks, token{kind: tokLParen, val: "(", pos: i})
-			i++
-		case ')':
-			toks = append(toks, token{kind: tokRParen, val: ")", pos: i})
-			i++
-		case '*':
-			toks = append(toks, token{kind: tokStar, val: "*", pos: i})
-			i++
-		case ':':
-			toks = append(toks, token{kind: tokOp, val: ":", pos: i})
-			i++
-		case '=':
-			toks = append(toks, token{kind: tokOp, val: "=", pos: i})
-			i++
-		case '!':
-			if i+1 < n && input[i+1] == '=' {
-				toks = append(toks, token{kind: tokOp, val: "!=", pos: i})
-				i += 2
-			} else {
-				return nil, fmt.Errorf("unexpected '!' at position %d (expected '!=')", i)
-			}
-		case '<', '>':
-			if i+1 < n && input[i+1] == '=' {
-				toks = append(toks, token{kind: tokOp, val: input[i : i+2], pos: i})
-				i += 2
-			} else {
-				toks = append(toks, token{kind: tokOp, val: input[i : i+1], pos: i})
-				i++
-			}
-		case '"', '\'':
-			q := input[i]
-			start := i
-			i++
-			var sb strings.Builder
-			closed := false
-			for i < n {
-				if input[i] == '\\' && i+1 < n {
-					sb.WriteByte(input[i+1])
-					i += 2
-					continue
-				}
-				if input[i] == q {
-					i++
-					closed = true
-					break
-				}
-				sb.WriteByte(input[i])
-				i++
-			}
-			if !closed {
-				return nil, fmt.Errorf("unterminated string literal starting at position %d", start)
-			}
-			toks = append(toks, token{kind: tokString, val: sb.String(), pos: start})
-		case '-':
-			if i+1 < n && unicode.IsDigit(rune(input[i+1])) {
-				start := i
-				i++
-				for i < n && (unicode.IsDigit(rune(input[i])) || input[i] == '.') {
-					i++
-				}
-				toks = append(toks, token{kind: tokIdent, val: input[start:i], pos: start})
-			} else {
-				toks = append(toks, token{kind: tokMinus, val: "-", pos: i})
-				i++
-			}
-		default:
-			start := i
-			for i < n && isIdentChar(input[i]) {
-				i++
-			}
-			if i == start {
-				return nil, fmt.Errorf("unexpected character %q at position %d", input[i], i)
-			}
-			toks = append(toks, token{kind: tokIdent, val: input[start:i], pos: start})
+		tok, next, err := lexNextToken(input, i)
+		if err != nil {
+			return nil, err
 		}
+		toks = append(toks, tok)
+		i = next
 	}
-	toks = append(toks, token{kind: tokEOF, pos: n})
+	toks = append(toks, token{kind: tokEOF, pos: len(input)})
 	return toks, nil
+}
+
+func lexNextToken(input string, i int) (token, int, error) {
+	if tok, ok := lexSingleChar(input[i], i); ok {
+		return tok, i + 1, nil
+	}
+	switch input[i] {
+	case '!':
+		if i+1 < len(input) && input[i+1] == '=' {
+			return token{kind: tokOp, val: "!=", pos: i}, i + 2, nil
+		}
+		return token{}, i, fmt.Errorf("unexpected '!' at position %d (expected '!=')", i)
+	case '<', '>':
+		if i+1 < len(input) && input[i+1] == '=' {
+			return token{kind: tokOp, val: input[i : i+2], pos: i}, i + 2, nil
+		}
+		return token{kind: tokOp, val: input[i : i+1], pos: i}, i + 1, nil
+	case '"', '\'':
+		return lexQuotedString(input, i)
+	case '-':
+		return lexMinusOrNumber(input, i), lexMinusEnd(input, i), nil
+	default:
+		return lexIdent(input, i)
+	}
+}
+
+func lexSingleChar(ch byte, pos int) (token, bool) {
+	switch ch {
+	case '(':
+		return token{kind: tokLParen, val: "(", pos: pos}, true
+	case ')':
+		return token{kind: tokRParen, val: ")", pos: pos}, true
+	case '*':
+		return token{kind: tokStar, val: "*", pos: pos}, true
+	case ':':
+		return token{kind: tokOp, val: ":", pos: pos}, true
+	case '=':
+		return token{kind: tokOp, val: "=", pos: pos}, true
+	default:
+		return token{}, false
+	}
+}
+
+func lexQuotedString(input string, start int) (token, int, error) {
+	q := input[start]
+	i := start + 1
+	var sb strings.Builder
+	for i < len(input) {
+		if input[i] == '\\' && i+1 < len(input) {
+			sb.WriteByte(input[i+1])
+			i += 2
+			continue
+		}
+		if input[i] == q {
+			return token{kind: tokString, val: sb.String(), pos: start}, i + 1, nil
+		}
+		sb.WriteByte(input[i])
+		i++
+	}
+	return token{}, i, fmt.Errorf("unterminated string literal starting at position %d", start)
+}
+
+func lexMinusEnd(input string, start int) int {
+	if start+1 >= len(input) || !unicode.IsDigit(rune(input[start+1])) {
+		return start + 1
+	}
+	i := start + 1
+	for i < len(input) && (unicode.IsDigit(rune(input[i])) || input[i] == '.') {
+		i++
+	}
+	return i
+}
+
+func lexMinusOrNumber(input string, start int) token {
+	end := lexMinusEnd(input, start)
+	if end == start+1 {
+		return token{kind: tokMinus, val: "-", pos: start}
+	}
+	return token{kind: tokIdent, val: input[start:end], pos: start}
+}
+
+func lexIdent(input string, start int) (token, int, error) {
+	i := start
+	for i < len(input) && isIdentChar(input[i]) {
+		i++
+	}
+	if i == start {
+		return token{}, i, fmt.Errorf("unexpected character %q at position %d", input[i], i)
+	}
+	return token{kind: tokIdent, val: input[start:i], pos: start}, i, nil
 }
 
 func isIdentChar(b byte) bool {
@@ -309,22 +326,27 @@ func compileRootPredicate(field string, col projection.ColumnValue, op string, v
 
 	case projection.StrategyEnum:
 		if len(col.Bools) > 0 && col.Dict == nil {
-			b, err := strconv.ParseBool(strings.ToLower(valTok.val))
-			if err != nil {
-				return nil, fmt.Errorf("field %q expects boolean value, got %q", field, valTok.val)
-			}
-			if op == "=" {
-				return projection.BoolEqExpr{Column: field, Value: b}, nil
-			}
-			if op == "!=" {
-				return projection.BoolEqExpr{Column: field, Value: !b}, nil
-			}
-			return nil, fmt.Errorf("boolean field %q does not support operator %q", field, op)
+			return compileBoolPredicate(field, op, valTok.val)
 		}
 		return compileEquality(field, op, valTok.val)
 
 	default:
 		return compileEquality(field, op, valTok.val)
+	}
+}
+
+func compileBoolPredicate(field, op, raw string) (projection.Expr, error) {
+	b, err := strconv.ParseBool(strings.ToLower(raw))
+	if err != nil {
+		return nil, fmt.Errorf("field %q expects boolean value, got %q", field, raw)
+	}
+	switch op {
+	case "=":
+		return projection.BoolEqExpr{Column: field, Value: b}, nil
+	case "!=":
+		return projection.BoolEqExpr{Column: field, Value: !b}, nil
+	default:
+		return nil, fmt.Errorf("boolean field %q does not support operator %q", field, op)
 	}
 }
 
