@@ -155,8 +155,8 @@ func (d *projectionDecoder) decodeColumn(n int, cm wireColMeta) (ColumnValue, er
 		return d.decodeBijectiveColumn(n, cm.Options)
 	case StrategyEnum:
 		return d.reader.readEnumColumn(n, cm.Options)
-	case StrategyBounded:
-		return d.reader.readDictColumnVal(strat)
+	case StrategyDict, StrategyDictionary, StrategyBounded:
+		return d.reader.readDictColumnVal(strat.Canonical())
 	case StrategyNumeric:
 		return d.reader.readNumericColumn(n, numericPrecision(cm.Options))
 	case StrategyTimestamp:

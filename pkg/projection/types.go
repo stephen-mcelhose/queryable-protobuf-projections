@@ -15,8 +15,9 @@ const (
 	StrategyUnspecified  EncodingStrategy = "ENCODING_UNSPECIFIED"
 	StrategyNumeric      EncodingStrategy = "NUMERIC"
 	StrategyEnum         EncodingStrategy = "ENUM"
-	StrategyBounded      EncodingStrategy = "BOUNDED"
-	StrategyDictionary   EncodingStrategy = "DICTIONARY" // Backward-compatible alias for BOUNDED
+	StrategyDict         EncodingStrategy = "DICT"
+	StrategyDictionary   EncodingStrategy = "DICTIONARY"
+	StrategyBounded      EncodingStrategy = "BOUNDED" // Backward-compatible alias for DICT
 	StrategyBijective    EncodingStrategy = "BIJECTIVE"
 	StrategyTimestamp    EncodingStrategy = "TIMESTAMP"
 	StrategyUUID         EncodingStrategy = "UUID"
@@ -31,8 +32,9 @@ func (s EncodingStrategy) IsValid() bool {
 	switch s {
 	case StrategyNumeric,
 		StrategyEnum,
-		StrategyBounded,
+		StrategyDict,
 		StrategyDictionary,
+		StrategyBounded,
 		StrategyBijective,
 		StrategyTimestamp,
 		StrategyUUID,
@@ -46,12 +48,14 @@ func (s EncodingStrategy) IsValid() bool {
 	}
 }
 
-// Canonical returns the canonical normalized strategy identifier (e.g. DICTIONARY -> BOUNDED).
+// Canonical returns the canonical normalized strategy identifier (e.g. DICTIONARY/BOUNDED -> DICT).
 func (s EncodingStrategy) Canonical() EncodingStrategy {
-	if s == StrategyDictionary {
-		return StrategyBounded
+	switch s {
+	case StrategyDictionary, StrategyBounded:
+		return StrategyDict
+	default:
+		return s
 	}
-	return s
 }
 
 // FieldTag declares the explicit ADR-0003 strategy and codec options for one proto path.

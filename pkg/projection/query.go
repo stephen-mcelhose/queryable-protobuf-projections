@@ -214,17 +214,17 @@ func (e ColInExpr) validate(ds *Dataset) error {
 		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	switch col.Strategy {
-	case StrategyBounded, StrategyEnum, StrategyUUID, StrategyBijective:
+	case StrategyDict, StrategyBounded, StrategyEnum, StrategyUUID, StrategyBijective:
 		return nil
 	default:
-		return fmt.Errorf("%w: field %q has strategy %q; IN filter only supported on BOUNDED, ENUM, UUID, and BIJECTIVE", ErrIncompatibleStrategy, e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q has strategy %q; IN filter only supported on DICT, ENUM, UUID, and BIJECTIVE", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 }
 
 func (e ColInExpr) evalMask(ds *Dataset, mask []bool) error {
 	col := ds.Columns[e.Column]
 	switch col.Strategy {
-	case StrategyBounded, StrategyEnum:
+	case StrategyDict, StrategyBounded, StrategyEnum:
 		evalDictIn(col.Dict, e.Values, mask)
 	case StrategyUUID:
 		evalUUIDIn(col, e.Values, mask)
@@ -346,8 +346,8 @@ func (e DictPartInExpr) validate(ds *Dataset) error {
 	if !ok {
 		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
-	if col.Strategy != StrategyBounded && col.Strategy != StrategyEnum {
-		return fmt.Errorf("%w: field %q strategy %q is not BOUNDED/ENUM", ErrIncompatibleStrategy, e.Column, col.Strategy)
+	if col.Strategy != StrategyDict && col.Strategy != StrategyBounded && col.Strategy != StrategyEnum {
+		return fmt.Errorf("%w: field %q strategy %q is not DICT/ENUM", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }

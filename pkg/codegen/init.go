@@ -95,8 +95,8 @@ func suggestStrategy(path string, name string) (string, string) {
 	case strings.Contains(lower, "source") || strings.Contains(lower, "status") || strings.Contains(lower, "type"):
 		return string(projection.StrategyEnum), "low-cardinality enum / categorical value"
 	case strings.Contains(lower, "instance"):
-		return "BIJECTIVE (or BOUNDED)", "grammar-constrained ID candidate for bit-packing"
+		return "BIJECTIVE (or DICT)", "grammar-constrained ID candidate for bit-packing"
 	default:
-		return string(projection.StrategyBounded), "dictionary-coded string (or keep IGNORED)"
+		return string(projection.StrategyDict), "dictionary-coded string (or keep IGNORED)"
 	}
 }

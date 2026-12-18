@@ -3,7 +3,7 @@
   "root_message": "TelemetryEvent",
   "fields": {
     "event_id": { "strategy": "UUID" },
-    "batch_group": { "strategy": "BOUNDED" },
+    "batch_group": { "strategy": "DICT" },
     "group_instance": {
       "strategy": "BIJECTIVE",
       "codec": "code_pair_u32",
@@ -11,13 +11,13 @@
     },
     "group_class": { "strategy": "DERIVED", "derived_from": "group_instance" },
     "entity.source": { "strategy": "ENUM" },
-    "entity.id": { "strategy": "BOUNDED" },
+    "entity.id": { "strategy": "DICT" },
     "recorded_at": { "strategy": "TIMESTAMP" },
     "deleted": { "strategy": "ENUM", "mode": "presence_bit" },
     "annotations": { "strategy": "SHREDDED_MAP" },
-    "readings.metric_code": { "strategy": "BOUNDED" },
+    "readings.metric_code": { "strategy": "DICT" },
     "readings.numeric.value": { "strategy": "NUMERIC", "precision": "f32", "required": true },
-    "readings.categorical.label": { "strategy": "BOUNDED", "required": true },
+    "readings.categorical.label": { "strategy": "DICT", "required": true },
     "readings.text.note": { "strategy": "TEXT_RESIDUAL", "required": true },
 
     "created_at": { "strategy": "IGNORED" },
