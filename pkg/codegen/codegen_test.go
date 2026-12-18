@@ -73,7 +73,10 @@ func TestGenerateGoAndPython(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Contains(t, goGen.LibraryFile, "func Search(ds *projection.Dataset, flt Filter)")
+	require.Contains(t, goGen.LibraryFile, "func LoadReader(r io.Reader)")
 	require.Contains(t, goGen.CLIFile, "newSearchCmd()")
+	require.Contains(t, goGen.CLIFile, "cmd.InOrStdin()")
+	require.Contains(t, goGen.CLIFile, "cmd.OutOrStdout()")
 	require.Contains(t, goGen.RunbookFile, "Operator Runbook")
 	require.Contains(t, goGen.RunbookFile, "## Preconditions")
 	require.Contains(t, goGen.RunbookFile, "**Expected output:**")
@@ -83,5 +86,6 @@ func TestGenerateGoAndPython(t *testing.T) {
 	pyGen, err := GeneratePython(plan, PythonGenOptions{ModuleName: "telemetry_qpp"})
 	require.NoError(t, err)
 	require.Contains(t, pyGen.LibraryFile, "def search(ds: dict[str, Any], flt: Filter)")
+	require.Contains(t, pyGen.LibraryFile, "sys.stdin.buffer.read()")
 	require.Contains(t, pyGen.CLIFile, "argparse.ArgumentParser")
 }
