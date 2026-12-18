@@ -80,7 +80,10 @@ func newEncodeCmd() *cobra.Command {
 					return err
 				}
 			}
-			fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\n", len(records), plan.Profile, len(res.Blob), float64(len(res.Blob))/float64(max(1, len(records))), float64(time.Since(t0).Microseconds())/1000.0)
+			fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\n",
+				len(records), plan.Profile, len(res.Blob),
+				float64(len(res.Blob))/float64(max(1, len(records))),
+				float64(time.Since(t0).Microseconds())/1000.0)
 			return nil
 		},
 	}
@@ -138,7 +141,8 @@ func newSearchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n", len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
+			fmt.Fprintf(cmd.OutOrStdout(), "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n",
+				len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
 			for i, id := range res.IDs {
 				if i >= limit {
 					break
