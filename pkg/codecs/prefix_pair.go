@@ -122,6 +122,10 @@ func (c *PrefixPairU32) DecodeColumn(buf []byte, offset int, n int) (projection.
 // NewDefaultRegistry returns a BijectiveRegistry pre-loaded with standard PrefixPairU32 codecs.
 func NewDefaultRegistry() *projection.BijectiveRegistry {
 	reg := projection.NewRegistry()
+	qgi, err := NewPrefixPairU32("qgi_u32", "C", "-I", 20, 12)
+	if err == nil {
+		reg.Register(qgi)
+	}
 	codePair, err := NewPrefixPairU32("code_pair_u32", "G", "-I", 20, 12)
 	if err == nil {
 		reg.Register(codePair)
@@ -129,10 +133,6 @@ func NewDefaultRegistry() *projection.BijectiveRegistry {
 	pairU32, err := NewPrefixPairU32("pair_u32", "G", "-I", 20, 12)
 	if err == nil {
 		reg.Register(pairU32)
-	}
-	qgiU32, err := NewPrefixPairU32("qgi_u32", "QG", "-I", 20, 12)
-	if err == nil {
-		reg.Register(qgiU32)
 	}
 	return reg
 }
