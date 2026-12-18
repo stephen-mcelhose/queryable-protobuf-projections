@@ -202,6 +202,42 @@ func writePKDB(ctx context.Context, path string, events []json.RawMessage) error
 	return tx.Commit()
 }
 
+type indexedStmts struct {
+	event   *sql.Stmt
+	ann     *sql.Stmt
+	reading *sql.Stmt
+}
+
+func prepareIndexedStmts(ctx context.Context, tx *sql.Tx) (*indexedStmts, error) {
+	evStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO telemetry_events
+			(row_idx, event_id, batch_group, group_instance, group_instance_u32, entity_source, entity_id, recorded_at_us, deleted)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return nil, err
+	}
+	annStmt, err := tx.PrepareContext(ctx, `INSERT INTO telemetry_annotations (event_id, key, value) VALUES (?, ?, ?)`)
+	if err != nil {
+		_ = evStmt.Close()
+		return nil, err
+	}
+	readStmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO telemetry_readings (event_id, kind, metric_code, numeric_value, categorical_label, text_note)
+		VALUES (?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = evStmt.Close()
+		_ = annStmt.Close()
+		return nil, err
+	}
+	return &indexedStmts{event: evStmt, ann: annStmt, reading: readStmt}, nil
+}
+
+func (s *indexedStmts) close() {
+	_ = s.event.Close()
+	_ = s.ann.Close()
+	_ = s.reading.Close()
+}
+
 func writeIndexedDB(ctx context.Context, path string, events []json.RawMessage, codec *codecs.PrefixPairU32) error {
 	db, err := openFreshDB(path)
 	if err != nil {
@@ -218,72 +254,80 @@ func writeIndexedDB(ctx context.Context, path string, events []json.RawMessage, 
 	}
 	defer tx.Rollback()
 
-	evStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO telemetry_events
-			(row_idx, event_id, batch_group, group_instance, group_instance_u32, entity_source, entity_id, recorded_at_us, deleted)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	stmts, err := prepareIndexedStmts(ctx, tx)
 	if err != nil {
 		return err
 	}
-	defer evStmt.Close()
-
-	annStmt, err := tx.PrepareContext(ctx, `INSERT INTO telemetry_annotations (event_id, key, value) VALUES (?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer annStmt.Close()
-
-	readStmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO telemetry_readings (event_id, kind, metric_code, numeric_value, categorical_label, text_note)
-		VALUES (?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
-	}
-	defer readStmt.Close()
+	defer stmts.close()
 
 	for idx, raw := range events {
-		var ev parsedEvent
-		if err := json.Unmarshal(raw, &ev); err != nil {
-			return fmt.Errorf("parse event %d: %w", idx, err)
-		}
-		u32, err := codec.Encode(ev.GroupInstance, ev.GroupClass)
-		if err != nil {
-			return fmt.Errorf("encode group_instance %q: %w", ev.GroupInstance, err)
-		}
-		tsUs, err := projection.ParseISO8601Micros(ev.RecordedAt)
-		if err != nil {
-			return fmt.Errorf("parse recordedAt %q: %w", ev.RecordedAt, err)
-		}
-		del := 0
-		if len(ev.Deleted) > 0 && string(ev.Deleted) != "null" {
-			del = 1
-		}
-		if _, err := evStmt.ExecContext(ctx, idx, ev.EventID, ev.BatchGroup, ev.GroupInstance,
-			strconv.FormatUint(uint64(u32), 10), ev.Entity.Source, ev.Entity.ID, tsUs, del); err != nil {
+		if err := insertIndexedEvent(ctx, stmts, idx, raw, codec); err != nil {
 			return err
-		}
-		for k, v := range ev.Annotations {
-			if _, err := annStmt.ExecContext(ctx, ev.EventID, k, v); err != nil {
-				return err
-			}
-		}
-		for _, r := range ev.Readings {
-			if r.Numeric != nil {
-				if _, err := readStmt.ExecContext(ctx, ev.EventID, "numeric", r.MetricCode, float64(r.Numeric.Value), nil, nil); err != nil {
-					return err
-				}
-			}
-			if r.Categorical != nil {
-				if _, err := readStmt.ExecContext(ctx, ev.EventID, "categorical", r.MetricCode, nil, r.Categorical.Label, nil); err != nil {
-					return err
-				}
-			}
-			if r.Text != nil {
-				if _, err := readStmt.ExecContext(ctx, ev.EventID, "text", r.MetricCode, nil, nil, r.Text.Note); err != nil {
-					return err
-				}
-			}
 		}
 	}
 	return tx.Commit()
+}
+
+func insertIndexedEvent(ctx context.Context, stmts *indexedStmts, idx int, raw json.RawMessage, codec *codecs.PrefixPairU32) error {
+	var ev parsedEvent
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return fmt.Errorf("parse event %d: %w", idx, err)
+	}
+	u32, err := codec.Encode(ev.GroupInstance, ev.GroupClass)
+	if err != nil {
+		return fmt.Errorf("encode group_instance %q: %w", ev.GroupInstance, err)
+	}
+	tsUs, err := projection.ParseISO8601Micros(ev.RecordedAt)
+	if err != nil {
+		return fmt.Errorf("parse recordedAt %q: %w", ev.RecordedAt, err)
+	}
+	del := 0
+	if len(ev.Deleted) > 0 && string(ev.Deleted) != "null" {
+		del = 1
+	}
+	if _, err := stmts.event.ExecContext(ctx, idx, ev.EventID, ev.BatchGroup, ev.GroupInstance,
+		strconv.FormatUint(uint64(u32), 10), ev.Entity.Source, ev.Entity.ID, tsUs, del); err != nil {
+		return err
+	}
+	if err := insertAnnotations(ctx, stmts.ann, ev.EventID, ev.Annotations); err != nil {
+		return err
+	}
+	return insertReadings(ctx, stmts.reading, ev.EventID, ev.Readings)
+}
+
+func insertAnnotations(ctx context.Context, stmt *sql.Stmt, eventID string, anns map[string]string) error {
+	for k, v := range anns {
+		if _, err := stmt.ExecContext(ctx, eventID, k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertReadings(ctx context.Context, stmt *sql.Stmt, eventID string, readings []parsedReading) error {
+	for _, r := range readings {
+		if err := insertOneReading(ctx, stmt, eventID, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertOneReading(ctx context.Context, stmt *sql.Stmt, eventID string, r parsedReading) error {
+	if r.Numeric != nil {
+		if _, err := stmt.ExecContext(ctx, eventID, "numeric", r.MetricCode, float64(r.Numeric.Value), nil, nil); err != nil {
+			return err
+		}
+	}
+	if r.Categorical != nil {
+		if _, err := stmt.ExecContext(ctx, eventID, "categorical", r.MetricCode, nil, r.Categorical.Label, nil); err != nil {
+			return err
+		}
+	}
+	if r.Text != nil {
+		if _, err := stmt.ExecContext(ctx, eventID, "text", r.MetricCode, nil, nil, r.Text.Note); err != nil {
+			return err
+		}
+	}
+	return nil
 }

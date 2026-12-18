@@ -20,65 +20,65 @@ func InitManifest(tree projection.SchemaTree, profile string) (projection.Manife
 	if profile == "" {
 		profile = strings.ToLower(tree.RootShortName) + "_projection"
 	}
-	fields := make(map[string]projection.FieldTag)
-	var hints []FieldHint
-
-	var walk func(sfields []projection.SchemaField, prefix string)
-	walk = func(sfields []projection.SchemaField, prefix string) {
-		for _, f := range sfields {
-			path := f.Name
-			if prefix != "" {
-				path = prefix + "." + f.Name
-			}
-			if f.IsMap {
-				fields[path] = projection.FieldTag{Strategy: projection.StrategyIgnored}
-				hints = append(hints, FieldHint{
-					ProtoPath:         path,
-					SuggestedStrategy: string(projection.StrategyShreddedMap),
-					Reason:            "protobuf map<k,v> (query by key or key=value)",
-				})
-				continue
-			}
-			if f.IsWellKnown {
-				fields[path] = projection.FieldTag{Strategy: projection.StrategyIgnored}
-				hints = append(hints, FieldHint{
-					ProtoPath:         path,
-					SuggestedStrategy: string(projection.StrategyTimestamp),
-					Reason:            "well-known timestamp/scalar wrapper",
-				})
-				continue
-			}
-			if f.IsMessage && !f.IsRecursive && len(f.Children) > 0 {
-				if f.Name == "deleted" {
-					fields[path] = projection.FieldTag{Strategy: projection.StrategyIgnored}
-					hints = append(hints, FieldHint{
-						ProtoPath:         path,
-						SuggestedStrategy: "ENUM (mode=presence_bit)",
-						Reason:            "soft-delete sub-message (1 bit/row)",
-					})
-					continue
-				}
-				walk(f.Children, path)
-				continue
-			}
-			fields[path] = projection.FieldTag{Strategy: projection.StrategyIgnored}
-			sug, reason := suggestStrategy(path, f.Name)
-			hints = append(hints, FieldHint{
-				ProtoPath:         path,
-				SuggestedStrategy: sug,
-				Reason:            reason,
-			})
-		}
-	}
-
-	walk(tree.Fields, "")
-	sort.Slice(hints, func(i, j int) bool { return hints[i].ProtoPath < hints[j].ProtoPath })
+	sc := &scaffoldCollector{fields: make(map[string]projection.FieldTag)}
+	sc.walk(tree.Fields, "")
+	sort.Slice(sc.hints, func(i, j int) bool { return sc.hints[i].ProtoPath < sc.hints[j].ProtoPath })
 
 	return projection.Manifest{
 		Profile:     profile,
 		RootMessage: tree.RootShortName,
-		Fields:      fields,
-	}, hints
+		Fields:      sc.fields,
+	}, sc.hints
+}
+
+type scaffoldCollector struct {
+	fields map[string]projection.FieldTag
+	hints  []FieldHint
+}
+
+func (sc *scaffoldCollector) walk(sfields []projection.SchemaField, prefix string) {
+	for _, f := range sfields {
+		path := joinProtoPath(prefix, f.Name)
+		if sc.shouldRecurse(f) {
+			sc.walk(f.Children, path)
+			continue
+		}
+		sc.addLeafHint(path, f)
+	}
+}
+
+func (sc *scaffoldCollector) shouldRecurse(f projection.SchemaField) bool {
+	return f.IsMessage && !f.IsMap && !f.IsWellKnown && !f.IsRecursive && len(f.Children) > 0 && f.Name != "deleted"
+}
+
+func (sc *scaffoldCollector) addLeafHint(path string, f projection.SchemaField) {
+	sc.fields[path] = projection.FieldTag{Strategy: projection.StrategyIgnored}
+	sug, reason := classifyLeafHint(path, f)
+	sc.hints = append(sc.hints, FieldHint{
+		ProtoPath:         path,
+		SuggestedStrategy: sug,
+		Reason:            reason,
+	})
+}
+
+func classifyLeafHint(path string, f projection.SchemaField) (string, string) {
+	switch {
+	case f.IsMap:
+		return string(projection.StrategyShreddedMap), "protobuf map<k,v> (query by key or key=value)"
+	case f.IsWellKnown:
+		return string(projection.StrategyTimestamp), "well-known timestamp/scalar wrapper"
+	case f.IsMessage && f.Name == "deleted":
+		return "ENUM (mode=presence_bit)", "soft-delete sub-message (1 bit/row)"
+	default:
+		return suggestStrategy(path, f.Name)
+	}
+}
+
+func joinProtoPath(prefix, name string) string {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
 }
 
 func suggestStrategy(path string, name string) (string, string) {
