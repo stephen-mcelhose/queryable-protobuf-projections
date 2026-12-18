@@ -34,7 +34,8 @@ func newLexer(input string) *lexer {
 	return &lexer{input: input, pos: 0}
 }
 
-func (l *lexer) tokenize() ([]token, error) {
+// Tokenize scans the input string and produces a slice of AIP-160 tokens ending in tokEOF.
+func (l *lexer) Tokenize() ([]token, error) {
 	var toks []token
 	for l.pos < len(l.input) {
 		if unicode.IsSpace(rune(l.input[l.pos])) {

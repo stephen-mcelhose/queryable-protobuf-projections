@@ -16,11 +16,11 @@ func Compile(ds *projection.Dataset, filter string) (projection.Expr, error) {
 	if strings.TrimSpace(filter) == "" {
 		return projection.MatchAll(), nil
 	}
-	toks, err := newLexer(filter).tokenize()
+	toks, err := newLexer(filter).Tokenize()
 	if err != nil {
 		return nil, err
 	}
-	expr, err := newParser(ds, toks).parse()
+	expr, err := newParser(ds, toks).Parse()
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,8 @@ func newParser(ds *projection.Dataset, toks []token) *parser {
 	}
 }
 
-func (p *parser) parse() (projection.Expr, error) {
+// Parse converts the token stream into a validated projection.Expr tree.
+func (p *parser) Parse() (projection.Expr, error) {
 	expr, err := p.parseOr()
 	if err != nil {
 		return nil, err
@@ -175,7 +176,7 @@ func (p *parser) parseComparison() (projection.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.compiler.compile(field, op, valTok)
+	return p.compiler.Compile(field, op, valTok)
 }
 
 func (p *parser) expectIdent(desc string) (string, error) {

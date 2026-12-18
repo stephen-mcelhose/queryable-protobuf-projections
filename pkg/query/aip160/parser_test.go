@@ -119,7 +119,7 @@ func TestLexer_Tokens(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			toks, err := newLexer(tc.input).tokenize()
+			toks, err := newLexer(tc.input).Tokenize()
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				require.ErrorContains(t, err, tc.wantErr)

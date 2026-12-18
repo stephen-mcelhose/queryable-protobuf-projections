@@ -16,7 +16,8 @@ func newPredicateCompiler(ds *projection.Dataset) *predicateCompiler {
 	return &predicateCompiler{ds: ds}
 }
 
-func (c *predicateCompiler) compile(field string, op string, valTok token) (projection.Expr, error) {
+// Compile maps an AIP-160 field path, comparison operator, and value token to a validated projection.Expr.
+func (c *predicateCompiler) Compile(field string, op string, valTok token) (projection.Expr, error) {
 	if expr, ok, err := c.tryRootColumn(field, op, valTok); ok || err != nil {
 		return expr, err
 	}
