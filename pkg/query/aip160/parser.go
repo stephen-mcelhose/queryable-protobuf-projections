@@ -93,7 +93,7 @@ func (p *parser) parseOr() (projection.Expr, error) {
 		return nil, err
 	}
 	children := []projection.Expr{left}
-	for p.peek().kind == tokIdent && p.peek().val == "OR" {
+	for p.matchesKeyword("OR") {
 		p.next()
 		right, err := p.parseAnd()
 		if err != nil {
@@ -101,10 +101,7 @@ func (p *parser) parseOr() (projection.Expr, error) {
 		}
 		children = append(children, right)
 	}
-	if len(children) == 1 {
-		return children[0], nil
-	}
-	return projection.OrExpr{Children: children}, nil
+	return combineOr(children), nil
 }
 
 func (p *parser) parseAnd() (projection.Expr, error) {
@@ -113,12 +110,8 @@ func (p *parser) parseAnd() (projection.Expr, error) {
 		return nil, err
 	}
 	children := []projection.Expr{left}
-	for {
-		t := p.peek()
-		if t.kind == tokEOF || t.kind == tokRParen || (t.kind == tokIdent && t.val == "OR") {
-			break
-		}
-		if t.kind == tokIdent && t.val == "AND" {
+	for p.hasMoreAndTerms() {
+		if p.matchesKeyword("AND") {
 			p.next()
 		}
 		right, err := p.parseUnary()
@@ -127,10 +120,34 @@ func (p *parser) parseAnd() (projection.Expr, error) {
 		}
 		children = append(children, right)
 	}
-	if len(children) == 1 {
-		return children[0], nil
+	return combineAnd(children), nil
+}
+
+func (p *parser) hasMoreAndTerms() bool {
+	t := p.peek()
+	if t.kind == tokEOF || t.kind == tokRParen {
+		return false
 	}
-	return projection.AndExpr{Children: children}, nil
+	return !(t.kind == tokIdent && t.val == "OR")
+}
+
+func (p *parser) matchesKeyword(kw string) bool {
+	t := p.peek()
+	return t.kind == tokIdent && t.val == kw
+}
+
+func combineOr(children []projection.Expr) projection.Expr {
+	if len(children) == 1 {
+		return children[0]
+	}
+	return projection.OrExpr{Children: children}
+}
+
+func combineAnd(children []projection.Expr) projection.Expr {
+	if len(children) == 1 {
+		return children[0]
+	}
+	return projection.AndExpr{Children: children}
 }
 
 func (p *parser) parseUnary() (projection.Expr, error) {
@@ -144,32 +161,60 @@ func (p *parser) parseUnary() (projection.Expr, error) {
 		return projection.NotExpr{Inner: inner}, nil
 	}
 	if t.kind == tokLParen {
-		p.next()
-		inner, err := p.parseOr()
-		if err != nil {
-			return nil, err
-		}
-		if p.peek().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' at position %d", p.peek().pos)
-		}
-		p.next()
-		return inner, nil
+		return p.parseParenthesized()
 	}
 	return p.parseComparison()
 }
 
+func (p *parser) parseParenthesized() (projection.Expr, error) {
+	p.next() // consume '('
+	inner, err := p.parseOr()
+	if err != nil {
+		return nil, err
+	}
+	if p.peek().kind != tokRParen {
+		return nil, fmt.Errorf("expected ')' at position %d", p.peek().pos)
+	}
+	p.next() // consume ')'
+	return inner, nil
+}
+
 func (p *parser) parseComparison() (projection.Expr, error) {
-	fieldTok := p.next()
-	if fieldTok.kind != tokIdent {
-		return nil, fmt.Errorf("expected field path at position %d, got %q", fieldTok.pos, fieldTok.val)
+	field, err := p.expectIdent("field path")
+	if err != nil {
+		return nil, err
 	}
-	opTok := p.next()
-	if opTok.kind != tokOp {
-		return nil, fmt.Errorf("expected comparison operator after %q at position %d, got %q", fieldTok.val, opTok.pos, opTok.val)
+	op, err := p.expectOperator(field)
+	if err != nil {
+		return nil, err
 	}
-	valTok := p.next()
-	if valTok.kind != tokString && valTok.kind != tokIdent && valTok.kind != tokStar {
-		return nil, fmt.Errorf("expected value after %q %s at position %d", fieldTok.val, opTok.val, valTok.pos)
+	valTok, err := p.expectValue(field, op)
+	if err != nil {
+		return nil, err
 	}
-	return p.compiler.compile(fieldTok.val, opTok.val, valTok)
+	return p.compiler.compile(field, op, valTok)
+}
+
+func (p *parser) expectIdent(desc string) (string, error) {
+	tok := p.next()
+	if tok.kind != tokIdent {
+		return "", fmt.Errorf("expected %s at position %d, got %q", desc, tok.pos, tok.val)
+	}
+	return tok.val, nil
+}
+
+func (p *parser) expectOperator(field string) (string, error) {
+	tok := p.next()
+	if tok.kind != tokOp {
+		return "", fmt.Errorf("expected comparison operator after %q at position %d, got %q", field, tok.pos, tok.val)
+	}
+	return tok.val, nil
+}
+
+func (p *parser) expectValue(field, op string) (token, error) {
+	tok := p.next()
+	if tok.kind != tokString && tok.kind != tokIdent && tok.kind != tokStar {
+		return token{}, fmt.Errorf("expected value after %q %s at position %d", field, op, tok.pos)
+	}
+	return tok, nil
 }

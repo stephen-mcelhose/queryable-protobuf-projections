@@ -17,61 +17,95 @@ func newPredicateCompiler(ds *projection.Dataset) *predicateCompiler {
 }
 
 func (c *predicateCompiler) compile(field string, op string, valTok token) (projection.Expr, error) {
-	// 1. Direct root column lookup.
-	if col, ok := c.ds.Columns[field]; ok {
-		return compileRootColumnPredicate(field, col, op, valTok)
+	if expr, ok, err := c.tryRootColumn(field, op, valTok); ok || err != nil {
+		return expr, err
 	}
-
-	// 2. Shredded map key lookup: "<mapCol>.<key>".
-	if dot := strings.IndexByte(field, '.'); dot > 0 {
-		prefix := field[:dot]
-		key := field[dot+1:]
-		if col, ok := c.ds.Columns[prefix]; ok && col.Strategy == projection.StrategyShreddedMap {
-			return compileMapKeyPredicate(prefix, key, op, valTok)
-		}
+	if expr, ok, err := c.tryShreddedMapKey(field, op, valTok); ok || err != nil {
+		return expr, err
 	}
+	if expr, ok, err := c.tryChildTableColumn(field, op, valTok); ok || err != nil {
+		return expr, err
+	}
+	return nil, fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", field, c.ds.Profile)
+}
 
-	// 3. Repeated child table column lookup.
+func (c *predicateCompiler) tryRootColumn(field, op string, valTok token) (projection.Expr, bool, error) {
+	col, ok := c.ds.Columns[field]
+	if !ok {
+		return nil, false, nil
+	}
+	expr, err := compileRootColumnPredicate(field, col, op, valTok)
+	return expr, true, err
+}
+
+func (c *predicateCompiler) tryShreddedMapKey(field, op string, valTok token) (projection.Expr, bool, error) {
+	dot := strings.IndexByte(field, '.')
+	if dot <= 0 {
+		return nil, false, nil
+	}
+	prefix := field[:dot]
+	key := field[dot+1:]
+	col, ok := c.ds.Columns[prefix]
+	if !ok || col.Strategy != projection.StrategyShreddedMap {
+		return nil, false, nil
+	}
+	expr, err := compileMapKeyPredicate(prefix, key, op, valTok)
+	return expr, true, err
+}
+
+func (c *predicateCompiler) tryChildTableColumn(field, op string, valTok token) (projection.Expr, bool, error) {
 	for tblName, tbl := range c.ds.Tables {
 		if col, ok := tbl.Columns[field]; ok {
-			return compileChildTablePredicate(tblName, field, col, op, valTok)
+			expr, err := compileChildTablePredicate(tblName, field, col, op, valTok)
+			return expr, true, err
 		}
 	}
-
-	return nil, fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", field, c.ds.Profile)
+	return nil, false, nil
 }
 
 func compileRootColumnPredicate(field string, col projection.ColumnValue, op string, valTok token) (projection.Expr, error) {
 	switch col.Strategy {
 	case projection.StrategyShreddedMap:
-		if op != ":" {
-			return nil, fmt.Errorf("shredded map field %q requires ':' operator (got %q)", field, op)
-		}
-		return projection.MapHasKeyExpr{Column: field, Keys: []string{valTok.val}}, nil
-
+		return compileMapHasKey(field, op, valTok.val)
 	case projection.StrategyTimestamp:
-		us, err := projection.ParseISO8601Micros(valTok.val)
-		if err != nil {
-			return nil, fmt.Errorf("field %q invalid timestamp %q: %w", field, valTok.val, err)
-		}
-		return compileTimestampRange(field, op, us)
-
+		return compileTimestampPredicate(field, op, valTok.val)
 	case projection.StrategyNumeric:
-		f, err := strconv.ParseFloat(valTok.val, 64)
-		if err != nil {
-			return nil, fmt.Errorf("field %q invalid number %q: %w", field, valTok.val, err)
-		}
-		return compileNumericRange(field, op, f)
-
+		return compileNumericPredicate(field, op, valTok.val)
 	case projection.StrategyEnum:
-		if len(col.Bools) > 0 && col.Dict == nil {
-			return compileBoolPredicate(field, op, valTok.val)
-		}
-		return compileEquality(field, op, valTok.val)
-
+		return compileEnumPredicate(field, col, op, valTok.val)
 	default:
 		return compileEquality(field, op, valTok.val)
 	}
+}
+
+func compileMapHasKey(field, op, key string) (projection.Expr, error) {
+	if op != ":" {
+		return nil, fmt.Errorf("shredded map field %q requires ':' operator (got %q)", field, op)
+	}
+	return projection.MapHasKeyExpr{Column: field, Keys: []string{key}}, nil
+}
+
+func compileTimestampPredicate(field, op, raw string) (projection.Expr, error) {
+	us, err := projection.ParseISO8601Micros(raw)
+	if err != nil {
+		return nil, fmt.Errorf("field %q invalid timestamp %q: %w", field, raw, err)
+	}
+	return compileTimestampRange(field, op, us)
+}
+
+func compileNumericPredicate(field, op, raw string) (projection.Expr, error) {
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return nil, fmt.Errorf("field %q invalid number %q: %w", field, raw, err)
+	}
+	return compileNumericRange(field, op, f)
+}
+
+func compileEnumPredicate(field string, col projection.ColumnValue, op, raw string) (projection.Expr, error) {
+	if len(col.Bools) > 0 && col.Dict == nil {
+		return compileBoolPredicate(field, op, raw)
+	}
+	return compileEquality(field, op, raw)
 }
 
 func compileMapKeyPredicate(mapCol string, key string, op string, valTok token) (projection.Expr, error) {
@@ -96,22 +130,27 @@ func compileChildTablePredicate(tblName string, field string, col projection.Col
 	}
 	switch op {
 	case "=":
-		return projection.ChildMatchExpr{
-			Table:   tblName,
-			Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpEq, Values: []string{valTok.val}}},
-		}, nil
+		return matchChildRowEq(tblName, field, valTok.val), nil
 	case "!=":
-		return projection.NotExpr{Inner: projection.ChildMatchExpr{
-			Table:   tblName,
-			Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpEq, Values: []string{valTok.val}}},
-		}}, nil
+		return projection.NotExpr{Inner: matchChildRowEq(tblName, field, valTok.val)}, nil
 	case ":":
-		return projection.ChildMatchExpr{
-			Table:   tblName,
-			Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpSubstr, Values: []string{valTok.val}}},
-		}, nil
+		return matchChildRowSubstr(tblName, field, valTok.val), nil
 	default:
 		return nil, fmt.Errorf("child field %q does not support operator %q", field, op)
+	}
+}
+
+func matchChildRowEq(tblName, field, val string) projection.Expr {
+	return projection.ChildMatchExpr{
+		Table:   tblName,
+		Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpEq, Values: []string{val}}},
+	}
+}
+
+func matchChildRowSubstr(tblName, field, val string) projection.Expr {
+	return projection.ChildMatchExpr{
+		Table:   tblName,
+		Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpSubstr, Values: []string{val}}},
 	}
 }
 
@@ -120,18 +159,25 @@ func compileChildNumericPredicate(tblName, field, op, rawVal string) (projection
 	if err != nil {
 		return nil, fmt.Errorf("child field %q invalid number %q: %w", field, rawVal, err)
 	}
+	switch op {
+	case "=":
+		return matchChildRowEq(tblName, field, rawVal), nil
+	case "!=":
+		return projection.NotExpr{Inner: matchChildRowEq(tblName, field, rawVal)}, nil
+	default:
+		cl, err := buildChildFloatRangeClause(field, op, f)
+		if err != nil {
+			return nil, err
+		}
+		return projection.ChildMatchExpr{Table: tblName, Clauses: []projection.ChildClause{cl}}, nil
+	}
+}
+
+func buildChildFloatRangeClause(field, op string, f float64) (projection.ChildClause, error) {
 	var cl projection.ChildClause
 	cl.Column = field
 	cl.Op = projection.ChildOpFloatRange
 	switch op {
-	case "=":
-		cl.Op = projection.ChildOpEq
-		cl.Values = []string{rawVal}
-	case "!=":
-		return projection.NotExpr{Inner: projection.ChildMatchExpr{
-			Table:   tblName,
-			Clauses: []projection.ChildClause{{Column: field, Op: projection.ChildOpEq, Values: []string{rawVal}}},
-		}}, nil
 	case ">=":
 		cl.Lower, cl.LowerInclusive = &f, true
 	case ">":
@@ -141,9 +187,9 @@ func compileChildNumericPredicate(tblName, field, op, rawVal string) (projection
 	case "<":
 		cl.Upper, cl.UpperInclusive = &f, false
 	default:
-		return nil, fmt.Errorf("child numeric field %q does not support operator %q", field, op)
+		return projection.ChildClause{}, fmt.Errorf("child numeric field %q does not support operator %q", field, op)
 	}
-	return projection.ChildMatchExpr{Table: tblName, Clauses: []projection.ChildClause{cl}}, nil
+	return cl, nil
 }
 
 func compileBoolPredicate(field, op, raw string) (projection.Expr, error) {
