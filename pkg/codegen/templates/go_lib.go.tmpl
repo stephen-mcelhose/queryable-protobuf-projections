@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+{{- if .KVFields}}
+	"slices"
+{{- end}}
 	"time"
 
 	"github.com/stephen-mcelhose/queryable-protobuf-projections/pkg/codecs"
@@ -91,8 +94,15 @@ func ToExpr(flt Filter) (projection.Expr, error) {
 	if len(flt.{{.GoName}}Keys) > 0 {
 		clauses = append(clauses, projection.MapHasKeyExpr{Column: {{quote .ProtoPath}}, Keys: flt.{{.GoName}}Keys})
 	}
-	for k, v := range flt.{{.GoName}}KV {
-		clauses = append(clauses, projection.MapKVExpr{Column: {{quote .ProtoPath}}, Key: k, Value: v})
+	if len(flt.{{.GoName}}KV) > 0 {
+		keys := make([]string, 0, len(flt.{{.GoName}}KV))
+		for k := range flt.{{.GoName}}KV {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			clauses = append(clauses, projection.MapKVExpr{Column: {{quote .ProtoPath}}, Key: k, Value: flt.{{.GoName}}KV[k]})
+		}
 	}
 {{- else if eq .Kind "presence_bit"}}
 	if !flt.Include{{.GoName}} {

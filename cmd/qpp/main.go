@@ -111,6 +111,9 @@ func newEncodeCmd() *cobra.Command {
 		Use:   "encode",
 		Short: "Encode JSON/JSONL records into a self-describing QPP binary projection",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if manifestPath == "-" && (inputPath == "" || inputPath == "-") {
+				return fmt.Errorf("--manifest and --input cannot both read from stdin ('-')")
+			}
 			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
 			if err != nil {
 				return err

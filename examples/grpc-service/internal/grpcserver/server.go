@@ -38,6 +38,9 @@ func (s *Server) SearchEvents(ctx context.Context, req *telemetryv1.SearchEvents
 	}
 
 	res, err := s.svc.Search(ctx, backend, protoToFilter(req.GetFilter()), limit, hydrate)
+	if errors.Is(err, domain.ErrInvalidFilter) {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "search failed: %v", err)
 	}
@@ -72,6 +75,9 @@ func (s *Server) GetEvent(ctx context.Context, req *telemetryv1.GetEventRequest)
 // CompareBackends runs the same typed filter on QPP and SQLite and returns parity & latencies.
 func (s *Server) CompareBackends(ctx context.Context, req *telemetryv1.CompareBackendsRequest) (*telemetryv1.CompareBackendsResponse, error) {
 	cmp, err := s.svc.Compare(ctx, protoToFilter(req.GetFilter()))
+	if errors.Is(err, domain.ErrInvalidFilter) {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "compare failed: %v", err)
 	}

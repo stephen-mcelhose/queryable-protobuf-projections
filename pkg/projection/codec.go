@@ -510,6 +510,9 @@ func unpackStringTable(buf []byte, offset int) ([]string, int, error) {
 	}
 	cnt := int(binary.LittleEndian.Uint32(buf[offset : offset+4]))
 	offset += 4
+	if cnt < 0 || cnt > (len(buf)-offset)/2 {
+		return nil, offset, fmt.Errorf("string table count %d exceeds remaining buffer (%d bytes)", cnt, len(buf)-offset)
+	}
 	out := make([]string, cnt)
 	for i := 0; i < cnt; i++ {
 		if offset+2 > len(buf) {

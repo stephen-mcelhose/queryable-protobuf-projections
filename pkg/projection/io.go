@@ -61,6 +61,9 @@ func tryUnmarshalWrapper(raw []byte, jsonKey string) ([]map[string]any, bool, er
 	if !ok {
 		return nil, false, nil
 	}
+	if trimmedArr := bytes.TrimSpace(arrRaw); len(trimmedArr) == 0 || trimmedArr[0] != '[' {
+		return nil, false, nil
+	}
 	var records []map[string]any
 	if err := json.Unmarshal(arrRaw, &records); err != nil {
 		return nil, false, fmt.Errorf("unmarshal JSON key %q array: %w", jsonKey, err)
