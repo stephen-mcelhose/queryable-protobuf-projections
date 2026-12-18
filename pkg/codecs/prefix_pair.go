@@ -126,5 +126,13 @@ func NewDefaultRegistry() *projection.BijectiveRegistry {
 	if err == nil {
 		reg.Register(codePair)
 	}
+	pairU32, err := NewPrefixPairU32("pair_u32", "G", "-I", 20, 12)
+	if err == nil {
+		reg.Register(pairU32)
+	}
+	qgiU32, err := NewPrefixPairU32("qgi_u32", "QG", "-I", 20, 12)
+	if err == nil {
+		reg.Register(qgiU32)
+	}
 	return reg
 }
