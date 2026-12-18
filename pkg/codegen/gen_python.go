@@ -39,13 +39,13 @@ func renderPythonLibrary(plan projection.CompiledPlan, fields []activeField, idC
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "#!/usr/bin/env python3\n\"\"\"Generated QPP Python library for profile %q (%s).\"\"\"\n\n", plan.Profile, plan.RootShortName)
 	b.WriteString("from __future__ import annotations\n\n")
-	b.WriteString("import time\nfrom dataclasses import dataclass, field\nfrom pathlib import Path\nfrom typing import Any\n\n")
+	b.WriteString("import sys\nimport time\nfrom dataclasses import dataclass, field\nfrom pathlib import Path\nfrom typing import Any\n\n")
 	b.WriteString("from aip160 import compile_aip160\nfrom codec_registry import parse_iso_us\nfrom decoder import decode_blob\nfrom plugins.prefix_pair import register_default_codecs\n")
 	b.WriteString("from query_ast import (\n    AndExpr, BoolEqExpr, ChildClause, ChildMatchExpr, ColInExpr,\n    Expr, MapHasKeyExpr, MapKVExpr, RangeExpr, eval_expr, extract_uuids, match_all,\n)\n\n")
 	fmt.Fprintf(&b, "ID_COLUMN = %q\n\n", idCol)
 
-	b.WriteString("def load(bin_path: Path) -> dict[str, Any]:\n")
-	b.WriteString("    register_default_codecs()\n    return decode_blob(Path(bin_path).read_bytes())\n\n\n")
+	b.WriteString("def load(bin_path: Path | str) -> dict[str, Any]:\n")
+	b.WriteString("    register_default_codecs()\n    if str(bin_path) == \"-\":\n        return decode_blob(sys.stdin.buffer.read())\n    return decode_blob(Path(bin_path).read_bytes())\n\n\n")
 
 	b.WriteString("@dataclass\nclass Filter:\n")
 	for _, f := range fields {
@@ -148,11 +148,11 @@ func renderPythonLibrary(plan projection.CompiledPlan, fields []activeField, idC
 func renderPythonCLI(plan projection.CompiledPlan, opts PythonGenOptions, fields []activeField) string {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "#!/usr/bin/env python3\n\"\"\"Generated thin stdlib argparse CLI for profile %q (%s).\"\"\"\n\n", plan.Profile, plan.RootShortName)
-	b.WriteString("from __future__ import annotations\n\nimport argparse\nfrom pathlib import Path\n\n")
+	b.WriteString("from __future__ import annotations\n\nimport argparse\n\n")
 	fmt.Fprintf(&b, "from %s_projection import Filter, load, search, search_aip160\n\n\n", opts.ModuleName)
 	b.WriteString("def main() -> None:\n")
 	fmt.Fprintf(&b, "    p = argparse.ArgumentParser(description=%q)\n", fmt.Sprintf("Query %s (%s) QPP binary projection", plan.RootShortName, plan.Profile))
-	b.WriteString("    p.add_argument(\"--bin\", type=Path, required=True, help=\"Path to QPP .bin artifact\")\n")
+	b.WriteString("    p.add_argument(\"--bin\", type=str, default=\"-\", help=\"Path to QPP .bin artifact ('-' for stdin)\")\n")
 	b.WriteString("    p.add_argument(\"--filter\", type=str, default=\"\", help=\"AIP-160 filter expression\")\n")
 	b.WriteString("    p.add_argument(\"--limit\", type=int, default=10)\n")
 	for _, f := range fields {

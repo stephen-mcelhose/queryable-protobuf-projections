@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,8 +20,10 @@ from query_ast import (
 
 ID_COLUMN = "event_id"
 
-def load(bin_path: Path) -> dict[str, Any]:
+def load(bin_path: Path | str) -> dict[str, Any]:
     register_default_codecs()
+    if str(bin_path) == "-":
+        return decode_blob(sys.stdin.buffer.read())
     return decode_blob(Path(bin_path).read_bytes())
 
 

@@ -4,6 +4,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ func newEncodeCmd() *cobra.Command {
 	var descPath, manifestPath, inputPath, outPath string
 	cmd := &cobra.Command{
 		Use:   "encode",
-		Short: "Encode JSON records into a QPP binary projection",
+		Short: "Encode JSON/JSONL records into a QPP binary projection",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rawM, err := os.ReadFile(manifestPath)
 			if err != nil {
@@ -50,35 +51,45 @@ func newEncodeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rawIn, err := os.ReadFile(inputPath)
+			var in io.Reader = cmd.InOrStdin()
+			if inputPath != "" && inputPath != "-" {
+				f, err := os.Open(inputPath)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				in = f
+			}
+			records, err := projection.ReadRecords(in, "events")
 			if err != nil {
 				return err
 			}
-			var wrapper map[string][]map[string]any
-			if err := json.Unmarshal(rawIn, &wrapper); err != nil {
-				return err
-			}
-			records := wrapper["events"]
 			t0 := time.Now()
 			res, err := projection.Encode(plan, records, genpkg.Registry())
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
-				return err
+			statusOut := cmd.OutOrStdout()
+			if outPath == "-" {
+				if _, err := cmd.OutOrStdout().Write(res.Blob); err != nil {
+					return err
+				}
+				statusOut = cmd.ErrOrStderr()
+			} else {
+				if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
+					return err
+				}
 			}
-			fmt.Printf("Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\n", len(records), plan.Profile, len(res.Blob), float64(len(res.Blob))/float64(max(1, len(records))), float64(time.Since(t0).Microseconds())/1000.0)
+			fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\n", len(records), plan.Profile, len(res.Blob), float64(len(res.Blob))/float64(max(1, len(records))), float64(time.Since(t0).Microseconds())/1000.0)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to FileDescriptorSet (.pb)")
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to ADR-0003 manifest (.json)")
-	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON corpus")
-	cmd.Flags().StringVar(&outPath, "out", "", "Output path for QPP .bin")
+	cmd.Flags().StringVar(&inputPath, "input", "-", "Path to JSON/JSONL corpus ('-' for stdin)")
+	cmd.Flags().StringVar(&outPath, "out", "-", "Output path for QPP .bin ('-' for stdout)")
 	_ = cmd.MarkFlagRequired("descriptor")
 	_ = cmd.MarkFlagRequired("manifest")
-	_ = cmd.MarkFlagRequired("input")
-	_ = cmd.MarkFlagRequired("out")
 	return cmd
 }
 
@@ -93,7 +104,13 @@ func newSearchCmd() *cobra.Command {
 		Short: "Query the QPP binary projection via typed flags or --filter (AIP-160)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tDec := time.Now()
-			ds, err := genpkg.Load(binPath)
+			var ds *projection.Dataset
+			var err error
+			if binPath == "" || binPath == "-" {
+				ds, err = genpkg.LoadReader(cmd.InOrStdin())
+			} else {
+				ds, err = genpkg.Load(binPath)
+			}
 			if err != nil {
 				return err
 			}
@@ -121,17 +138,17 @@ func newSearchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n", len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
+			fmt.Fprintf(cmd.OutOrStdout(), "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n", len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
 			for i, id := range res.IDs {
 				if i >= limit {
 					break
 				}
-				fmt.Printf("  %s\n", id)
+				fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", id)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&binPath, "bin", "", "Path to QPP .bin artifact (required)")
+	cmd.Flags().StringVar(&binPath, "bin", "-", "Path to QPP .bin artifact ('-' for stdin)")
 	cmd.Flags().StringVar(&filterStr, "filter", "", "AIP-160 filter expression")
 	cmd.Flags().IntVar(&limit, "limit", 10, "Max matched IDs to print")
 	cmd.Flags().StringSliceVar(&flt.EventID, "event-id", nil, "Filter by event_id")
@@ -149,6 +166,5 @@ func newSearchCmd() *cobra.Command {
 	cmd.Flags().Float64Var(&rawReadingsNumericValueMax, "readings-numeric-value-max", 0, "Maximum readings.numeric.value")
 	cmd.Flags().StringSliceVar(&flt.ReadingsCategoricalLabel, "readings-categorical-label", nil, "Filter by readings.categorical.label")
 	cmd.Flags().StringVar(&flt.ReadingsTextNoteContains, "readings-text-note-contains", "", "Substring match on readings.text.note")
-	_ = cmd.MarkFlagRequired("bin")
 	return cmd
 }

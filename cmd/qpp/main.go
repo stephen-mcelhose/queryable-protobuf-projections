@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -49,28 +50,35 @@ func newInitCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if outPath != "" {
+			if outPath != "" && outPath != "-" {
 				if err := os.WriteFile(outPath, append(raw, '\n'), 0o644); err != nil {
 					return err
 				}
-				fmt.Printf("Wrote fail-closed scaffold (%d fields, all IGNORED) to %s\n\n", len(hints), outPath)
-			} else {
-				fmt.Println(string(raw))
+				fmt.Fprintf(cmd.OutOrStdout(), "Wrote fail-closed scaffold (%d fields, all IGNORED) to %s\n\n", len(hints), outPath)
+				printHints(cmd.OutOrStdout(), hints)
+				return nil
 			}
-			fmt.Println("Discovered Fields & Suggested Strategies (flip only the fields your access patterns need):")
-			for _, h := range hints {
-				fmt.Printf("  %-38s -> %-26s (%s)\n", h.ProtoPath, h.SuggestedStrategy, h.Reason)
+			if _, err := cmd.OutOrStdout().Write(append(raw, '\n')); err != nil {
+				return err
 			}
+			printHints(cmd.ErrOrStderr(), hints)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to compiled protobuf FileDescriptorSet (.pb) (required)")
 	cmd.Flags().StringVar(&rootMsg, "root", "", "Root protobuf message name (required)")
 	cmd.Flags().StringVar(&profile, "profile", "", "Projection profile name")
-	cmd.Flags().StringVar(&outPath, "out", "", "Output path for scaffold manifest.json (stdout if empty)")
+	cmd.Flags().StringVar(&outPath, "out", "-", "Output path for scaffold manifest.json ('-' or empty for stdout)")
 	_ = cmd.MarkFlagRequired("descriptor")
 	_ = cmd.MarkFlagRequired("root")
 	return cmd
+}
+
+func printHints(w io.Writer, hints []codegen.FieldHint) {
+	fmt.Fprintln(w, "Discovered Fields & Suggested Strategies (flip only the fields your access patterns need):")
+	for _, h := range hints {
+		fmt.Fprintf(w, "  %-38s -> %-26s (%s)\n", h.ProtoPath, h.SuggestedStrategy, h.Reason)
+	}
 }
 
 func newValidateCmd() *cobra.Command {
@@ -79,21 +87,20 @@ func newValidateCmd() *cobra.Command {
 		Use:   "validate",
 		Short: "Fail-closed validation of an ADR-0003 sidecar manifest against a FileDescriptorSet",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			plan, err := loadAndCompile(descPath, manifestPath, rootMsg)
+			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("OK: profile=%s root=%s visited=%d active_cols=%d derived=%d ignored=%d\n",
+			fmt.Fprintf(cmd.OutOrStdout(), "OK: profile=%s root=%s visited=%d active_cols=%d derived=%d ignored=%d\n",
 				plan.Profile, plan.RootShortName, plan.VisitedProtoFields,
 				len(plan.Columns), len(plan.DerivedPaths), len(plan.IgnoredPaths))
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to FileDescriptorSet (.pb) (required)")
-	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to ADR-0003 manifest (.json) (required)")
+	cmd.Flags().StringVar(&manifestPath, "manifest", "-", "Path to ADR-0003 manifest (.json) ('-' for stdin)")
 	cmd.Flags().StringVar(&rootMsg, "root", "", "Optional root message override")
 	_ = cmd.MarkFlagRequired("descriptor")
-	_ = cmd.MarkFlagRequired("manifest")
 	return cmd
 }
 
@@ -102,23 +109,20 @@ func newEncodeCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "encode",
-		Short: "Encode JSON records into a self-describing QPP binary projection",
+		Short: "Encode JSON/JSONL records into a self-describing QPP binary projection",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			plan, err := loadAndCompile(descPath, manifestPath, rootMsg)
+			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
 			if err != nil {
 				return err
 			}
-			raw, err := os.ReadFile(inputPath)
+			r, closeFn, err := openInput(cmd, inputPath)
 			if err != nil {
 				return err
 			}
-			var wrapper map[string][]map[string]any
-			if err := json.Unmarshal(raw, &wrapper); err != nil {
-				return fmt.Errorf("unmarshal input JSON: %w", err)
-			}
-			records, ok := wrapper[jsonKey]
-			if !ok {
-				return fmt.Errorf("JSON root key %q not found in %s", jsonKey, inputPath)
+			defer closeFn()
+			records, err := projection.ReadRecords(r, jsonKey)
+			if err != nil {
+				return err
 			}
 			t0 := time.Now()
 			res, err := projection.Encode(plan, records, codecs.NewDefaultRegistry())
@@ -126,30 +130,37 @@ func newEncodeCmd() *cobra.Command {
 				return err
 			}
 			encMs := float64(time.Since(t0).Microseconds()) / 1000.0
+			statusOut := cmd.OutOrStdout()
 			if !dryRun && outPath != "" {
-				if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-					return err
-				}
-				if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
-					return err
+				if outPath == "-" {
+					if _, err := cmd.OutOrStdout().Write(res.Blob); err != nil {
+						return err
+					}
+					statusOut = cmd.ErrOrStderr()
+				} else {
+					if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+						return err
+					}
+					if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
+						return err
+					}
 				}
 			}
 			bPerRec := float64(len(res.Blob)) / float64(max(1, len(records)))
-			fmt.Printf("Encoded N=%d profile=%s bytes=%d (%.1f B/rec) encode_ms=%.1f dry_run=%v\n",
+			fmt.Fprintf(statusOut, "Encoded N=%d profile=%s bytes=%d (%.1f B/rec) encode_ms=%.1f dry_run=%v\n",
 				len(records), plan.Profile, len(res.Blob), bPerRec, encMs, dryRun)
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&descPath, "descriptor", "", "Path to FileDescriptorSet (.pb) (required)")
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to ADR-0003 manifest (.json) (required)")
-	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON corpus (required)")
-	cmd.Flags().StringVar(&outPath, "out", "", "Output path for QPP .bin artifact")
-	cmd.Flags().StringVar(&jsonKey, "json-key", "records", "Top-level JSON array key containing records")
+	cmd.Flags().StringVar(&inputPath, "input", "-", "Path to JSON/JSONL corpus ('-' for stdin)")
+	cmd.Flags().StringVar(&outPath, "out", "", "Output path for QPP .bin artifact ('-' for stdout)")
+	cmd.Flags().StringVar(&jsonKey, "json-key", "records", "Top-level JSON array key when input is a wrapper object")
 	cmd.Flags().StringVar(&rootMsg, "root", "", "Optional root message override")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Encode and report byte counts without writing file")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Encode and report byte counts without writing output")
 	_ = cmd.MarkFlagRequired("descriptor")
 	_ = cmd.MarkFlagRequired("manifest")
-	_ = cmd.MarkFlagRequired("input")
 	return cmd
 }
 
@@ -160,12 +171,13 @@ func newSearchCmd() *cobra.Command {
 		Use:   "search",
 		Short: "Execute an AIP-160 filter query directly against a QPP binary projection",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			blob, err := os.ReadFile(binPath)
+			r, closeFn, err := openInput(cmd, binPath)
 			if err != nil {
 				return err
 			}
+			defer closeFn()
 			tDec := time.Now()
-			ds, err := projection.Decode(blob, codecs.NewDefaultRegistry())
+			ds, err := projection.DecodeReader(r, codecs.NewDefaultRegistry())
 			if err != nil {
 				return err
 			}
@@ -179,7 +191,8 @@ func newSearchCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n",
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\n",
 				len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)
 			if idCol != "" {
 				ids, err := projection.ExtractUUIDs(ds, idCol, res.RowIndices)
@@ -190,7 +203,7 @@ func newSearchCmd() *cobra.Command {
 					if i >= limit {
 						break
 					}
-					fmt.Printf("  %s\n", id)
+					fmt.Fprintf(out, "  %s\n", id)
 				}
 				return nil
 			}
@@ -198,16 +211,15 @@ func newSearchCmd() *cobra.Command {
 				if i >= limit {
 					break
 				}
-				fmt.Printf("  row=%d\n", r)
+				fmt.Fprintf(out, "  row=%d\n", r)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&binPath, "bin", "", "Path to QPP .bin artifact (required)")
+	cmd.Flags().StringVar(&binPath, "bin", "-", "Path to QPP .bin artifact ('-' for stdin)")
 	cmd.Flags().StringVar(&filterExpr, "filter", "", "AIP-160 filter expression")
 	cmd.Flags().StringVar(&idCol, "id-col", "", "UUID column path to display (empty prints 0-based row indices)")
 	cmd.Flags().IntVar(&limit, "limit", 10, "Maximum matched rows to print")
-	_ = cmd.MarkFlagRequired("bin")
 	return cmd
 }
 
@@ -222,7 +234,7 @@ func newGenCmd() *cobra.Command {
 			"    --pkg telemetryqpp --cli telemetry-qpp --json-key events \\\n" +
 			"    --import-path github.com/stephen-mcelhose/queryable-protobuf-projections/examples/telemetry/generated/telemetryqpp",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			plan, err := loadAndCompile(descPath, manifestPath, rootMsg)
+			plan, err := loadAndCompile(cmd, descPath, manifestPath, rootMsg)
 			if err != nil {
 				return err
 			}
@@ -305,8 +317,24 @@ func newGenCmd() *cobra.Command {
 	return cmd
 }
 
-func loadAndCompile(descPath string, manifestPath string, rootOverride string) (projection.CompiledPlan, error) {
-	rawManifest, err := os.ReadFile(manifestPath)
+func openInput(cmd *cobra.Command, path string) (io.Reader, func(), error) {
+	if path == "" || path == "-" {
+		return cmd.InOrStdin(), func() {}, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return f, func() { _ = f.Close() }, nil
+}
+
+func loadAndCompile(cmd *cobra.Command, descPath string, manifestPath string, rootOverride string) (projection.CompiledPlan, error) {
+	r, closeFn, err := openInput(cmd, manifestPath)
+	if err != nil {
+		return projection.CompiledPlan{}, fmt.Errorf("read manifest %q: %w", manifestPath, err)
+	}
+	defer closeFn()
+	rawManifest, err := io.ReadAll(r)
 	if err != nil {
 		return projection.CompiledPlan{}, fmt.Errorf("read manifest %q: %w", manifestPath, err)
 	}

@@ -96,6 +96,7 @@ func renderGoLibrary(plan projection.CompiledPlan, opts GoGenOptions, fields []a
 	fmt.Fprintf(&b, "package %s\n\n", opts.PackageName)
 	b.WriteString("import (\n")
 	b.WriteString("\t\"fmt\"\n")
+	b.WriteString("\t\"io\"\n")
 	b.WriteString("\t\"os\"\n")
 	b.WriteString("\t\"time\"\n\n")
 	b.WriteString("\t\"github.com/stephen-mcelhose/queryable-protobuf-projections/pkg/codecs\"\n")
@@ -119,6 +120,11 @@ func renderGoLibrary(plan projection.CompiledPlan, opts GoGenOptions, fields []a
 	b.WriteString("\t\treturn nil, fmt.Errorf(\"read bin %q: %w\", binPath, err)\n")
 	b.WriteString("\t}\n")
 	b.WriteString("\treturn projection.Decode(blob, Registry())\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("// LoadReader decodes a QPP binary projection from any io.Reader (e.g. Cobra cmd.InOrStdin()).\n")
+	b.WriteString("func LoadReader(r io.Reader) (*projection.Dataset, error) {\n")
+	b.WriteString("\treturn projection.DecodeReader(r, Registry())\n")
 	b.WriteString("}\n\n")
 
 	// Result struct
@@ -295,6 +301,7 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 	b.WriteString("import (\n")
 	b.WriteString("\t\"encoding/json\"\n")
 	b.WriteString("\t\"fmt\"\n")
+	b.WriteString("\t\"io\"\n")
 	b.WriteString("\t\"os\"\n")
 	b.WriteString("\t\"strings\"\n")
 	b.WriteString("\t\"time\"\n\n")
@@ -313,25 +320,26 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 	// encode command
 	b.WriteString("func newEncodeCmd() *cobra.Command {\n")
 	b.WriteString("\tvar descPath, manifestPath, inputPath, outPath string\n")
-	b.WriteString("\tcmd := &cobra.Command{\n\t\tUse: \"encode\",\n\t\tShort: \"Encode JSON records into a QPP binary projection\",\n")
+	b.WriteString("\tcmd := &cobra.Command{\n\t\tUse: \"encode\",\n\t\tShort: \"Encode JSON/JSONL records into a QPP binary projection\",\n")
 	b.WriteString("\t\tRunE: func(cmd *cobra.Command, args []string) error {\n")
 	b.WriteString("\t\t\trawM, err := os.ReadFile(manifestPath)\n\t\t\tif err != nil { return err }\n")
 	b.WriteString("\t\t\tvar manifest projection.Manifest\n\t\t\tif err := json.Unmarshal(rawM, &manifest); err != nil { return err }\n")
 	b.WriteString("\t\t\ttree, err := protoadapter.LoadSchemaTree(descPath, manifest.RootMessage)\n\t\t\tif err != nil { return err }\n")
 	b.WriteString("\t\t\tplan, err := projection.CompilePlan(tree, manifest, genpkg.Registry())\n\t\t\tif err != nil { return err }\n")
-	b.WriteString("\t\t\trawIn, err := os.ReadFile(inputPath)\n\t\t\tif err != nil { return err }\n")
-	fmt.Fprintf(&b, "\t\t\tvar wrapper map[string][]map[string]any\n\t\t\tif err := json.Unmarshal(rawIn, &wrapper); err != nil { return err }\n")
-	fmt.Fprintf(&b, "\t\t\trecords := wrapper[%q]\n", opts.JSONRootKey)
+	b.WriteString("\t\t\tvar in io.Reader = cmd.InOrStdin()\n")
+	b.WriteString("\t\t\tif inputPath != \"\" && inputPath != \"-\" {\n\t\t\t\tf, err := os.Open(inputPath)\n\t\t\t\tif err != nil { return err }\n\t\t\t\tdefer f.Close()\n\t\t\t\tin = f\n\t\t\t}\n")
+	fmt.Fprintf(&b, "\t\t\trecords, err := projection.ReadRecords(in, %q)\n\t\t\tif err != nil { return err }\n", opts.JSONRootKey)
 	b.WriteString("\t\t\tt0 := time.Now()\n")
 	b.WriteString("\t\t\tres, err := projection.Encode(plan, records, genpkg.Registry())\n\t\t\tif err != nil { return err }\n")
-	b.WriteString("\t\t\tif err := os.WriteFile(outPath, res.Blob, 0o644); err != nil { return err }\n")
-	b.WriteString("\t\t\tfmt.Printf(\"Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\\n\", len(records), plan.Profile, len(res.Blob), float64(len(res.Blob))/float64(max(1, len(records))), float64(time.Since(t0).Microseconds())/1000.0)\n")
+	b.WriteString("\t\t\tstatusOut := cmd.OutOrStdout()\n")
+	b.WriteString("\t\t\tif outPath == \"-\" {\n\t\t\t\tif _, err := cmd.OutOrStdout().Write(res.Blob); err != nil { return err }\n\t\t\t\tstatusOut = cmd.ErrOrStderr()\n\t\t\t} else {\n\t\t\t\tif err := os.WriteFile(outPath, res.Blob, 0o644); err != nil { return err }\n\t\t\t}\n")
+	b.WriteString("\t\t\tfmt.Fprintf(statusOut, \"Encoded N=%d profile=%s bytes=%d (%.1f B/rec) in %.1f ms\\n\", len(records), plan.Profile, len(res.Blob), float64(len(res.Blob))/float64(max(1, len(records))), float64(time.Since(t0).Microseconds())/1000.0)\n")
 	b.WriteString("\t\t\treturn nil\n\t\t},\n\t}\n")
 	b.WriteString("\tcmd.Flags().StringVar(&descPath, \"descriptor\", \"\", \"Path to FileDescriptorSet (.pb)\")\n")
 	b.WriteString("\tcmd.Flags().StringVar(&manifestPath, \"manifest\", \"\", \"Path to ADR-0003 manifest (.json)\")\n")
-	b.WriteString("\tcmd.Flags().StringVar(&inputPath, \"input\", \"\", \"Path to JSON corpus\")\n")
-	b.WriteString("\tcmd.Flags().StringVar(&outPath, \"out\", \"\", \"Output path for QPP .bin\")\n")
-	b.WriteString("\t_ = cmd.MarkFlagRequired(\"descriptor\")\n\t_ = cmd.MarkFlagRequired(\"manifest\")\n\t_ = cmd.MarkFlagRequired(\"input\")\n\t_ = cmd.MarkFlagRequired(\"out\")\n")
+	b.WriteString("\tcmd.Flags().StringVar(&inputPath, \"input\", \"-\", \"Path to JSON/JSONL corpus ('-' for stdin)\")\n")
+	b.WriteString("\tcmd.Flags().StringVar(&outPath, \"out\", \"-\", \"Output path for QPP .bin ('-' for stdout)\")\n")
+	b.WriteString("\t_ = cmd.MarkFlagRequired(\"descriptor\")\n\t_ = cmd.MarkFlagRequired(\"manifest\")\n")
 	b.WriteString("\treturn cmd\n}\n\n")
 
 	// search command
@@ -353,7 +361,10 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 
 	b.WriteString("\tcmd := &cobra.Command{\n\t\tUse: \"search\",\n\t\tShort: \"Query the QPP binary projection via typed flags or --filter (AIP-160)\",\n")
 	b.WriteString("\t\tRunE: func(cmd *cobra.Command, args []string) error {\n")
-	b.WriteString("\t\t\ttDec := time.Now()\n\t\t\tds, err := genpkg.Load(binPath)\n\t\t\tif err != nil { return err }\n")
+	b.WriteString("\t\t\ttDec := time.Now()\n")
+	b.WriteString("\t\t\tvar ds *projection.Dataset\n\t\t\tvar err error\n")
+	b.WriteString("\t\t\tif binPath == \"\" || binPath == \"-\" {\n\t\t\t\tds, err = genpkg.LoadReader(cmd.InOrStdin())\n\t\t\t} else {\n\t\t\t\tds, err = genpkg.Load(binPath)\n\t\t\t}\n")
+	b.WriteString("\t\t\tif err != nil { return err }\n")
 	b.WriteString("\t\t\tdecMs := float64(time.Since(tDec).Microseconds()) / 1000.0\n")
 	b.WriteString("\t\t\tvar res genpkg.Result\n")
 	b.WriteString("\t\t\tif strings.TrimSpace(filterStr) != \"\" {\n")
@@ -369,11 +380,11 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 	}
 	b.WriteString("\t\t\t\tres, err = genpkg.Search(ds, flt)\n\t\t\t}\n")
 	b.WriteString("\t\t\tif err != nil { return err }\n")
-	b.WriteString("\t\t\tfmt.Printf(\"Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\\n\", len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)\n")
-	b.WriteString("\t\t\tfor i, id := range res.IDs {\n\t\t\t\tif i >= limit { break }\n\t\t\t\tfmt.Printf(\"  %s\\n\", id)\n\t\t\t}\n")
+	b.WriteString("\t\t\tfmt.Fprintf(cmd.OutOrStdout(), \"Matched %d / %d rows in %.1f us (decode=%.2f ms, profile=%s)\\n\", len(res.RowIndices), ds.RowCount, res.ElapsedMicros, decMs, ds.Profile)\n")
+	b.WriteString("\t\t\tfor i, id := range res.IDs {\n\t\t\t\tif i >= limit { break }\n\t\t\t\tfmt.Fprintf(cmd.OutOrStdout(), \"  %s\\n\", id)\n\t\t\t}\n")
 	b.WriteString("\t\t\treturn nil\n\t\t},\n\t}\n")
 
-	b.WriteString("\tcmd.Flags().StringVar(&binPath, \"bin\", \"\", \"Path to QPP .bin artifact (required)\")\n")
+	b.WriteString("\tcmd.Flags().StringVar(&binPath, \"bin\", \"-\", \"Path to QPP .bin artifact ('-' for stdin)\")\n")
 	b.WriteString("\tcmd.Flags().StringVar(&filterStr, \"filter\", \"\", \"AIP-160 filter expression\")\n")
 	b.WriteString("\tcmd.Flags().IntVar(&limit, \"limit\", 10, \"Max matched IDs to print\")\n")
 	for _, f := range fields {
@@ -406,7 +417,7 @@ func renderGoCLI(plan projection.CompiledPlan, opts GoGenOptions, fields []activ
 			fmt.Fprintf(&b, "\tcmd.Flags().StringSliceVar(&flt.%s, %q, nil, \"Filter by %s\")\n", f.GoName, f.FlagName, f.Col.ProtoPath)
 		}
 	}
-	b.WriteString("\t_ = cmd.MarkFlagRequired(\"bin\")\n\treturn cmd\n}\n")
+	b.WriteString("\treturn cmd\n}\n")
 
 	formatted, err := format.Source(b.Bytes())
 	if err != nil {

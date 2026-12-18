@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 
 from telemetry_qpp_projection import Filter, load, search, search_aip160
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Query TelemetryEvent (telemetry_demo) QPP binary projection")
-    p.add_argument("--bin", type=Path, required=True, help="Path to QPP .bin artifact")
+    p.add_argument("--bin", type=str, default="-", help="Path to QPP .bin artifact ('-' for stdin)")
     p.add_argument("--filter", type=str, default="", help="AIP-160 filter expression")
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--event-id", action="append", default=[])

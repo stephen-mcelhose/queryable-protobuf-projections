@@ -3,6 +3,7 @@ package telemetryqpp
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -26,6 +27,11 @@ func Load(binPath string) (*projection.Dataset, error) {
 		return nil, fmt.Errorf("read bin %q: %w", binPath, err)
 	}
 	return projection.Decode(blob, Registry())
+}
+
+// LoadReader decodes a QPP binary projection from any io.Reader (e.g. Cobra cmd.InOrStdin()).
+func LoadReader(r io.Reader) (*projection.Dataset, error) {
+	return projection.DecodeReader(r, Registry())
 }
 
 // Result holds matched primary-key UUIDs, 0-based row indices, and latency.
