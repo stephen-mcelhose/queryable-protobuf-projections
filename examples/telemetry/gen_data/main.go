@@ -106,6 +106,13 @@ func main() {
 			"checksumSha256":   fmt.Sprintf("%016x%016x%016x%016x", rng.Uint64(), rng.Uint64(), rng.Uint64(), rng.Uint64()),
 			"legacyExternalId": fmt.Sprintf("LEG-TEL-%08d", i),
 			"complianceTag":    "SOC2-TELEMETRY-RETENTION-7Y",
+			"provenance": map[string]any{
+				"collectorVersion": "4.8.1-collector",
+				"network": map[string]any{
+					"gatewayMac": fmt.Sprintf("52:54:00:%02x:%02x:%02x", rng.Intn(256), rng.Intn(256), rng.Intn(256)),
+					"hopCount":   rng.Intn(8) + 1,
+				},
+			},
 			"entity": map[string]any{
 				"source":          src,
 				"id":              entID,

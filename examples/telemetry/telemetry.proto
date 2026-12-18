@@ -45,6 +45,19 @@ message TelemetryEvent {
   string checksum_sha256 = 25;
   string legacy_external_id = 26;
   string compliance_tag = 27;
+
+  // --- Deeply nested provenance hierarchy (3 levels: provenance.network.gateway_mac) ---
+  Provenance provenance = 28;
+}
+
+message Provenance {
+  NetworkRoute network = 1;
+  string collector_version = 2;
+}
+
+message NetworkRoute {
+  string gateway_mac = 1;
+  uint32 hop_count = 2;
 }
 
 message Entity {

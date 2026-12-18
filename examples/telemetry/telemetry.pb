@@ -5,8 +5,8 @@
 seconds (Rseconds
 nanos (RnanosB…
 com.google.protobufBTimestampProtoPZ2google.golang.org/protobuf/types/known/timestamppbø¢GPBªGoogle.Protobuf.WellKnownTypesbproto3
-ž
-telemetry.prototelemetry.v1google/protobuf/timestamp.proto"“	
+—
+telemetry.prototelemetry.v1google/protobuf/timestamp.proto"Í	
 TelemetryEvent
 event_id (	ReventId
 batch_group (	R
@@ -43,10 +43,21 @@ user_agent (	R	userAgent(
 raw_payload_json (	RrawPayloadJson'
 checksum_sha256 (	RchecksumSha256,
 legacy_external_id (	RlegacyExternalId%
-compliance_tag (	RcomplianceTag>
+compliance_tag (	RcomplianceTag8
+
+provenance (2.telemetry.v1.ProvenanceR
+provenance>
 AnnotationsEntry
 key (	Rkey
-value (	Rvalue:8"ê
+value (	Rvalue:8"o
+
+Provenance4
+network (2.telemetry.v1.NetworkRouteRnetwork+
+collector_version (	RcollectorVersion"L
+NetworkRoute
+gateway_mac (	R
+gatewayMac
+	hop_count (RhopCount"ê
 Entity
 source (	Rsource
 id (	Rid!
