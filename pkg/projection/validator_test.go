@@ -1,113 +1,50 @@
 package projection
 
 import (
-	"encoding/binary"
-	"fmt"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// stubPairCodec is a minimal pure-test BijectiveCodec ("G<a>-I<b>" -> uint32)
-// keeping internal/projection tests decoupled from internal/codecs.
-type stubPairCodec struct{}
-
-func (stubPairCodec) Name() string { return "pair_u32" }
-
-func (stubPairCodec) EncodeColumn(values []any, records []map[string]any, opts map[string]any) ([]byte, error) {
-	validateKey, _ := opts["validate_derived_json"].(string)
-	out := make([]byte, len(values)*4)
-	for i, raw := range values {
-		str, _ := raw.(string)
-		if str == "" {
-			continue
-		}
-		parts := strings.Split(strings.TrimPrefix(str, "G"), "-I")
-		if len(parts) != 2 {
-			return nil, fmt.Errorf("bad pair %q", str)
-		}
-		a, err := strconv.ParseUint(parts[0], 10, 32)
-		if err != nil {
-			return nil, err
-		}
-		b, err := strconv.ParseUint(parts[1], 10, 32)
-		if err != nil {
-			return nil, err
-		}
-		if validateKey != "" && i < len(records) {
-			if derived, _ := records[i][validateKey].(string); derived != "" && derived != fmt.Sprintf("G%d", a) {
-				return nil, fmt.Errorf("derived mismatch %q vs %q", derived, str)
-			}
-		}
-		binary.LittleEndian.PutUint32(out[i*4:(i+1)*4], (uint32(a)<<12)|uint32(b))
+func TestCompilePlan_HeaderGuards(t *testing.T) {
+	type testCase struct {
+		name     string
+		manifest Manifest
+		wantErr  string
 	}
-	return out, nil
-}
 
-func (stubPairCodec) DecodeColumn(buf []byte, offset int, n int) (ColumnValue, int, error) {
-	end := offset + n*4
-	if end > len(buf) {
-		return ColumnValue{}, offset, fmt.Errorf("truncated pair_u32")
-	}
-	arr := make([]uint32, n)
-	for i := 0; i < n; i++ {
-		arr[i] = binary.LittleEndian.Uint32(buf[offset+i*4 : offset+(i+1)*4])
-	}
-	return ColumnValue{Strategy: StrategyBijective, Uint32s: arr}, end, nil
-}
-
-func newTestRegistry() *BijectiveRegistry {
-	reg := NewRegistry()
-	reg.Register(stubPairCodec{})
-	return reg
-}
-
-func sampleTree() SchemaTree {
-	return SchemaTree{
-		RootShortName: "TelemetryEvent",
-		Fields: []SchemaField{
-			{Name: "event_id", JSONName: "eventId"},
-			{Name: "group_instance", JSONName: "groupInstance"},
-			{Name: "group_class", JSONName: "groupClass"},
-			{Name: "locale", JSONName: "locale"},
-			{
-				Name:      "deleted",
-				JSONName:  "deleted",
-				IsMessage: true,
-				Children: []SchemaField{
-					{Name: "user_id", JSONName: "userId"},
-				},
-			},
-			{Name: "labels", JSONName: "labels", IsMessage: true, IsMap: true},
-			{
-				Name:       "readings",
-				JSONName:   "readings",
-				IsMessage:  true,
-				IsRepeated: true,
-				Children: []SchemaField{
-					{Name: "metric_code", JSONName: "metricCode"},
-					{
-						Name:      "numeric",
-						JSONName:  "numeric",
-						IsMessage: true,
-						Children: []SchemaField{
-							{Name: "value_primary", JSONName: "valuePrimary"},
-						},
-					},
-				},
-			},
+	testCases := []testCase{
+		{
+			name:     "MUST error when profile is empty",
+			manifest: Manifest{Profile: "", RootMessage: "R", Fields: map[string]FieldTag{}},
+			wantErr:  "manifest must define profile, root_message, and fields",
+		},
+		{
+			name:     "MUST error when root_message is empty",
+			manifest: Manifest{Profile: "p", RootMessage: "", Fields: map[string]FieldTag{}},
+			wantErr:  "manifest must define profile, root_message, and fields",
+		},
+		{
+			name:     "MUST error when fields map is nil",
+			manifest: Manifest{Profile: "p", RootMessage: "R", Fields: nil},
+			wantErr:  "manifest must define profile, root_message, and fields",
 		},
 	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := CompilePlan(sampleTree(), tc.manifest, nil)
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }
 
-func TestCompilePlan(t *testing.T) {
+func TestCompilePlan_FailClosedAndCompatibilityGuards(t *testing.T) {
 	type testCase struct {
-		name           string
-		manifest       Manifest
-		wantActiveCols int
-		wantErrContain string
+		name     string
+		manifest Manifest
+		wantErr  string
 	}
 
 	validFields := func() map[string]FieldTag {
@@ -131,42 +68,51 @@ func TestCompilePlan(t *testing.T) {
 
 	testCases := []testCase{
 		{
-			name:           "MUST fail closed when a proto field lacks an explicit strategy",
-			manifest:       withMutation(func(f map[string]FieldTag) { delete(f, "locale") }),
-			wantErrContain: "locale",
+			name:     "MUST fail closed when any proto field lacks an explicit strategy",
+			manifest: withMutation(func(f map[string]FieldTag) { delete(f, "locale") }),
+			wantErr:  "fail-closed violation: 1 proto field(s) lack an explicit ADR-0003 EncodingStrategy: [locale]",
 		},
 		{
 			name: "MUST fail closed on ENCODING_UNSPECIFIED",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["locale"] = FieldTag{Strategy: StrategyUnspecified}
 			}),
-			wantErrContain: "ENCODING_UNSPECIFIED",
+			wantErr: "ENCODING_UNSPECIFIED (forbidden by ADR-0003 fail-closed policy)",
+		},
+		{
+			name: "MUST fail closed on invalid strategy string",
+			manifest: withMutation(func(f map[string]FieldTag) {
+				f["locale"] = FieldTag{Strategy: EncodingStrategy("UNKNOWN_STRAT")}
+			}),
+			wantErr: "has invalid strategy \"UNKNOWN_STRAT\"",
 		},
 		{
 			name: "MUST fail closed on unknown BIJECTIVE codec",
 			manifest: withMutation(func(f map[string]FieldTag) {
-				f["group_instance"] = FieldTag{Strategy: StrategyBijective, Codec: "missing"}
+				f["group_instance"] = FieldTag{Strategy: StrategyBijective, Codec: "missing_codec"}
 			}),
-			wantErrContain: "missing",
+			wantErr: "requires registered BIJECTIVE codec, got \"missing_codec\"",
 		},
 		{
-			name: "MUST fail closed on stale unknown manifest path",
+			name: "MUST fail closed on stale unreachable manifest path",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["does_not_exist"] = FieldTag{Strategy: StrategyIgnored}
 			}),
-			wantErrContain: "does_not_exist",
+			wantErr: "manifest contains unknown/unreachable proto paths: [does_not_exist]",
 		},
 		{
 			name: "MUST fail closed when map field uses non-SHREDDED_MAP strategy",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["labels"] = FieldTag{Strategy: StrategyBounded}
 			}),
-			wantErrContain: "SHREDDED_MAP",
+			wantErr: "map field \"labels\" must use SHREDDED_MAP or IGNORED, got BOUNDED",
 		},
 		{
-			name:           "MUST compile valid fail-closed manifest with repeated subtable branch",
-			manifest:       withMutation(func(map[string]FieldTag) {}),
-			wantActiveCols: 6,
+			name: "MUST fail closed when message field uses leaf strategy without presence_bit",
+			manifest: withMutation(func(f map[string]FieldTag) {
+				f["deleted"] = FieldTag{Strategy: StrategyBounded}
+			}),
+			wantErr: "message field \"deleted\" cannot use leaf strategy BOUNDED",
 		},
 	}
 
@@ -175,16 +121,59 @@ func TestCompilePlan(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := CompilePlan(tree, tc.manifest, reg)
-			if tc.wantErrContain != "" {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.wantErrContain)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.wantActiveCols, len(plan.Columns))
-			require.Equal(t, []string{"group_class"}, plan.DerivedPaths)
-			require.Equal(t, []string{"locale"}, plan.IgnoredPaths)
+			_, err := CompilePlan(tree, tc.manifest, reg)
+			require.Error(t, err)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
+}
+
+func TestCompilePlan_OptionPassThroughAndPartitioning(t *testing.T) {
+	manifest := Manifest{
+		Profile:     "valid_profile",
+		RootMessage: "TelemetryEvent",
+		Fields: map[string]FieldTag{
+			"event_id":                       {Strategy: StrategyUUID},
+			"group_instance":                 {Strategy: StrategyBijective, Codec: "pair_u32", ValidateDerivedJSON: "groupClass"},
+			"group_class":                    {Strategy: StrategyDerived, DerivedFrom: "group_instance"},
+			"locale":                         {Strategy: StrategyIgnored},
+			"deleted":                        {Strategy: StrategyEnum, Mode: "presence_bit"},
+			"labels":                         {Strategy: StrategyShreddedMap},
+			"readings.metric_code":           {Strategy: StrategyBounded, FallbackJSON: "altCode"},
+			"readings.numeric.value_primary": {Strategy: StrategyNumeric, Precision: "f32", Required: true},
+		},
+	}
+
+	plan, err := CompilePlan(sampleTree(), manifest, newTestRegistry())
+	require.NoError(t, err)
+
+	require.Equal(t, "valid_profile", plan.Profile)
+	require.Equal(t, "TelemetryEvent", plan.RootShortName)
+	require.Equal(t, []string{"group_class"}, plan.DerivedPaths)
+	require.Equal(t, []string{"locale"}, plan.IgnoredPaths)
+	require.Equal(t, 6, len(plan.Columns))
+
+	colMap := make(map[string]ColumnSpec, len(plan.Columns))
+	for _, c := range plan.Columns {
+		colMap[c.ProtoPath] = c
+	}
+
+	// Root column options
+	require.Equal(t, "pair_u32", colMap["group_instance"].Options["codec"])
+	require.Equal(t, "groupClass", colMap["group_instance"].Options["validate_derived_json"])
+	require.Equal(t, "presence_bit", colMap["deleted"].Options["mode"])
+
+	// Child column repeated metadata and options
+	metricCol := colMap["readings.metric_code"]
+	require.Equal(t, "readings", metricCol.RepeatedRoot)
+	require.Equal(t, "readings", metricCol.RepeatedJSONKey)
+	require.Equal(t, "", metricCol.SubtableBranch)
+	require.Equal(t, "altCode", metricCol.Options["fallback_json"])
+
+	valCol := colMap["readings.numeric.value_primary"]
+	require.Equal(t, "readings", valCol.RepeatedRoot)
+	require.Equal(t, "numeric", valCol.SubtableBranch)
+	require.Equal(t, "numeric", valCol.SubtableJSONKey)
+	require.Equal(t, "f32", valCol.Options["precision"])
+	require.Equal(t, true, valCol.Options["required"])
 }

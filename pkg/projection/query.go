@@ -33,26 +33,35 @@ func ValidateExpr(ds *Dataset, expr Expr) error {
 
 // Eval validates and evaluates a QueryAST expression against ds, returning matched 0-based row indices.
 func Eval(ds *Dataset, expr Expr) (EvalResult, error) {
-	if ds == nil {
-		return EvalResult{}, fmt.Errorf("dataset must not be nil")
-	}
 	if err := ValidateExpr(ds, expr); err != nil {
 		return EvalResult{}, err
 	}
+	exec := newQueryExecutor(ds)
+	return exec.execute(expr)
+}
 
-	t0 := time.Now()
+type queryExecutor struct {
+	ds   *Dataset
+	mask []bool
+}
+
+func newQueryExecutor(ds *Dataset) *queryExecutor {
 	mask := make([]bool, ds.RowCount)
 	for i := range mask {
 		mask[i] = true
 	}
+	return &queryExecutor{ds: ds, mask: mask}
+}
+
+func (qe *queryExecutor) execute(expr Expr) (EvalResult, error) {
+	t0 := time.Now()
 	if expr != nil {
-		if err := expr.evalMask(ds, mask); err != nil {
+		if err := expr.evalMask(qe.ds, qe.mask); err != nil {
 			return EvalResult{}, err
 		}
 	}
-
 	rows := make([]int, 0, 64)
-	for i, keep := range mask {
+	for i, keep := range qe.mask {
 		if keep {
 			rows = append(rows, i)
 		}
@@ -63,6 +72,9 @@ func Eval(ds *Dataset, expr Expr) (EvalResult, error) {
 
 // ExtractUUIDs resolves matched row indices into canonical lowercase UUID strings from idCol.
 func ExtractUUIDs(ds *Dataset, idCol string, rows []int) ([]string, error) {
+	if ds == nil {
+		return nil, fmt.Errorf("dataset must not be nil")
+	}
 	col, ok := ds.Columns[idCol]
 	if !ok {
 		return nil, fmt.Errorf("id column %q is not present in projection profile %q", idCol, ds.Profile)
@@ -121,7 +133,7 @@ func (e AndExpr) evalMask(ds *Dataset, mask []bool) error {
 	return nil
 }
 
-// OrExpr unions all child predicates, then intersects with the incoming mask.
+// OrExpr evaluates each branch against the full candidate set and unions surviving rows into mask.
 type OrExpr struct{ Children []Expr }
 
 func (e OrExpr) validate(ds *Dataset) error {
@@ -136,33 +148,29 @@ func (e OrExpr) validate(ds *Dataset) error {
 }
 
 func (e OrExpr) evalMask(ds *Dataset, mask []bool) error {
-	if len(e.Children) == 0 {
-		clear(mask)
-		return nil
-	}
-	acc := make([]bool, len(mask))
-	sub := make([]bool, len(mask))
+	union := make([]bool, len(mask))
 	for _, c := range e.Children {
 		if c == nil {
 			continue
 		}
-		copy(sub, mask)
-		if err := c.evalMask(ds, sub); err != nil {
+		branch := make([]bool, len(mask))
+		for i, v := range mask {
+			branch[i] = v
+		}
+		if err := c.evalMask(ds, branch); err != nil {
 			return err
 		}
-		for i, v := range sub {
+		for i, v := range branch {
 			if v {
-				acc[i] = true
+				union[i] = true
 			}
 		}
 	}
-	for i := range mask {
-		mask[i] = mask[i] && acc[i]
-	}
+	intersectMask(mask, union)
 	return nil
 }
 
-// NotExpr negates an inner predicate against the active rows in mask.
+// NotExpr inverts the inner predicate within the current surviving mask.
 type NotExpr struct{ Inner Expr }
 
 func (e NotExpr) validate(ds *Dataset) error {
@@ -174,64 +182,207 @@ func (e NotExpr) validate(ds *Dataset) error {
 
 func (e NotExpr) evalMask(ds *Dataset, mask []bool) error {
 	if e.Inner == nil {
-		clear(mask)
 		return nil
 	}
-	sub := make([]bool, len(mask))
-	copy(sub, mask)
-	if err := e.Inner.evalMask(ds, sub); err != nil {
+	innerMask := make([]bool, len(mask))
+	for i := range innerMask {
+		innerMask[i] = true
+	}
+	if err := e.Inner.evalMask(ds, innerMask); err != nil {
 		return err
 	}
 	for i := range mask {
-		if sub[i] {
+		if mask[i] && innerMask[i] {
 			mask[i] = false
 		}
 	}
 	return nil
 }
 
-// ColInExpr matches rows where Column equals any string in Values.
-// Supports UUID, BOUNDED, ENUM (dict or presence_bit), BIJECTIVE, TEXT_RESIDUAL, and NUMERIC.
+// ColInExpr filters a single root column for membership in Values.
 type ColInExpr struct {
 	Column string
 	Values []string
 }
 
 func (e ColInExpr) validate(ds *Dataset) error {
-	if _, ok := ds.Columns[e.Column]; !ok {
+	col, ok := ds.Columns[e.Column]
+	if !ok {
 		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+	}
+	switch col.Strategy {
+	case StrategyBounded, StrategyEnum, StrategyUUID, StrategyBijective:
+		return nil
+	default:
+		return fmt.Errorf("field %q has strategy %q; IN filter only supported on BOUNDED, ENUM, UUID, and BIJECTIVE", e.Column, col.Strategy)
+	}
+}
+
+func (e ColInExpr) evalMask(ds *Dataset, mask []bool) error {
+	col := ds.Columns[e.Column]
+	switch col.Strategy {
+	case StrategyBounded, StrategyEnum:
+		evalDictIn(col.Dict, e.Values, mask)
+	case StrategyUUID:
+		evalUUIDIn(col, e.Values, mask)
+	case StrategyBijective:
+		evalBijectiveIn(col, e.Values, mask)
 	}
 	return nil
 }
 
-func (e ColInExpr) evalMask(ds *Dataset, mask []bool) error {
-	if len(e.Values) == 0 {
+func evalDictIn(dc *DictColumn, values []string, mask []bool) {
+	if dc == nil {
 		clear(mask)
-		return nil
+		return
 	}
-	col := ds.Columns[e.Column]
-	switch col.Strategy {
-	case StrategyUUID:
-		return evalUUIDIn(col, e.Values, mask)
-	case StrategyBounded:
-		return evalDictIn(col.Dict, e.Values, mask)
-	case StrategyEnum:
-		if len(col.Bools) > 0 && col.Dict == nil {
-			return evalBoolStringIn(col.Bools, e.Values, mask)
+	if len(values) == 1 {
+		evalDictSingleVal(dc, values[0], mask)
+		return
+	}
+	evalDictMultiVal(dc, values, mask)
+}
+
+func evalDictSingleVal(dc *DictColumn, val string, mask []bool) {
+	code, ok := dc.Vocab[val]
+	if !ok {
+		clear(mask)
+		return
+	}
+	for i := range mask {
+		if mask[i] && dc.IDs[i] != code {
+			mask[i] = false
 		}
-		return evalDictIn(col.Dict, e.Values, mask)
-	case StrategyBijective:
-		return evalUint32In(col.Uint32s, e.Values, mask)
-	case StrategyTextResidual:
-		return evalTextIn(col.Strings, e.Values, mask)
-	case StrategyNumeric:
-		return evalNumericIn(col, e.Values, mask)
-	default:
-		return fmt.Errorf("column %q strategy %q does not support equality/IN", e.Column, col.Strategy)
 	}
 }
 
-// BoolEqExpr matches rows where a boolean/presence_bit column equals Value.
+func evalDictMultiVal(dc *DictColumn, values []string, mask []bool) {
+	codes := make(map[uint32]struct{}, len(values))
+	for _, v := range values {
+		if c, ok := dc.Vocab[v]; ok {
+			codes[c] = struct{}{}
+		}
+	}
+	if len(codes) == 0 {
+		clear(mask)
+		return
+	}
+	for i := range mask {
+		if mask[i] {
+			if _, ok := codes[dc.IDs[i]]; !ok {
+				mask[i] = false
+			}
+		}
+	}
+}
+
+func evalUUIDIn(col ColumnValue, values []string, mask []bool) {
+	if len(col.UUIDIndex) > 0 {
+		evalUUIDInIndexed(col, values, mask)
+		return
+	}
+	evalUUIDInScan(col, values, mask)
+}
+
+func evalUUIDInIndexed(col ColumnValue, values []string, mask []bool) {
+	hit := make([]bool, len(mask))
+	for _, v := range values {
+		u, err := parseUUID(v)
+		if err != nil {
+			continue
+		}
+		if row, ok := col.UUIDIndex[u]; ok {
+			hit[row] = true
+		}
+	}
+	intersectMask(mask, hit)
+}
+
+func evalUUIDInScan(col ColumnValue, values []string, mask []bool) {
+	target := make(map[[16]byte]struct{}, len(values))
+	for _, v := range values {
+		if u, err := parseUUID(v); err == nil {
+			target[u] = struct{}{}
+		}
+	}
+	for i := range mask {
+		if mask[i] {
+			if _, ok := target[col.UUIDs[i]]; !ok {
+				mask[i] = false
+			}
+		}
+	}
+}
+
+func evalBijectiveIn(col ColumnValue, values []string, mask []bool) {
+	targets := make(map[uint32]struct{}, len(values))
+	for _, v := range values {
+		if n, err := strconv.ParseUint(v, 10, 32); err == nil {
+			targets[uint32(n)] = struct{}{}
+		}
+	}
+	for i := range mask {
+		if mask[i] {
+			if _, ok := targets[col.Uint32s[i]]; !ok {
+				mask[i] = false
+			}
+		}
+	}
+}
+
+// DictPartInExpr extracts a substring from a dictionary column, splits by Sep, and checks part index Part.
+type DictPartInExpr struct {
+	Column string
+	Sep    string
+	Part   int
+	Values []string
+}
+
+func (e DictPartInExpr) validate(ds *Dataset) error {
+	col, ok := ds.Columns[e.Column]
+	if !ok {
+		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+	}
+	if col.Strategy != StrategyBounded && col.Strategy != StrategyEnum {
+		return fmt.Errorf("field %q strategy %q is not BOUNDED/ENUM", e.Column, col.Strategy)
+	}
+	return nil
+}
+
+func (e DictPartInExpr) evalMask(ds *Dataset, mask []bool) error {
+	col := ds.Columns[e.Column]
+	if col.Dict == nil {
+		clear(mask)
+		return nil
+	}
+	valSet := make(map[string]struct{}, len(e.Values))
+	for _, v := range e.Values {
+		valSet[v] = struct{}{}
+	}
+	matchingCodes := make(map[uint32]struct{})
+	for str, code := range col.Dict.Vocab {
+		parts := strings.Split(str, e.Sep)
+		if e.Part < len(parts) {
+			if _, ok := valSet[parts[e.Part]]; ok {
+				matchingCodes[code] = struct{}{}
+			}
+		}
+	}
+	if len(matchingCodes) == 0 {
+		clear(mask)
+		return nil
+	}
+	for i := range mask {
+		if mask[i] {
+			if _, ok := matchingCodes[col.Dict.IDs[i]]; !ok {
+				mask[i] = false
+			}
+		}
+	}
+	return nil
+}
+
+// BoolEqExpr matches ENUM mode=presence_bit or boolean-encoded columns against Value.
 type BoolEqExpr struct {
 	Column string
 	Value  bool
@@ -242,8 +393,8 @@ func (e BoolEqExpr) validate(ds *Dataset) error {
 	if !ok {
 		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
 	}
-	if len(col.Bools) == 0 && ds.RowCount > 0 {
-		return fmt.Errorf("field %q is not a boolean/presence_bit column", e.Column)
+	if len(col.Bools) == 0 {
+		return fmt.Errorf("field %q does not contain presence_bit / boolean data", e.Column)
 	}
 	return nil
 }
@@ -258,83 +409,7 @@ func (e BoolEqExpr) evalMask(ds *Dataset, mask []bool) error {
 	return nil
 }
 
-// DictPartInExpr matches rows where splitting a dictionary string on Sep yields a part in Values.
-// Part == 0 matches the prefix before Sep; Part == 1 matches the suffix after Sep.
-type DictPartInExpr struct {
-	Column string
-	Sep    string
-	Part   int
-	Values []string
-}
-
-func (e DictPartInExpr) validate(ds *Dataset) error {
-	col, ok := ds.Columns[e.Column]
-	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
-	}
-	if col.Strategy != StrategyBounded && col.Strategy != StrategyEnum {
-		return fmt.Errorf("field %q strategy %q does not support dictionary part lookup", e.Column, col.Strategy)
-	}
-	return nil
-}
-
-func (e DictPartInExpr) evalMask(ds *Dataset, mask []bool) error {
-	col := ds.Columns[e.Column]
-	if col.Dict == nil {
-		clear(mask)
-		return nil
-	}
-	validCodes := matchDictPartCodes(col.Dict.Rev, e.Sep, e.Part, e.Values)
-	if len(validCodes) == 0 {
-		clear(mask)
-		return nil
-	}
-	filterMaskByCodeSet(col.Dict.IDs, validCodes, mask)
-	return nil
-}
-
-func matchDictPartCodes(rev []string, sep string, part int, values []string) map[uint32]struct{} {
-	want := make(map[string]struct{}, len(values))
-	for _, v := range values {
-		want[v] = struct{}{}
-	}
-	valid := make(map[uint32]struct{})
-	for idx, entry := range rev {
-		p, ok := splitDictPart(entry, sep, part)
-		if !ok {
-			continue
-		}
-		if _, match := want[p]; match {
-			valid[uint32(idx+1)] = struct{}{}
-		}
-	}
-	return valid
-}
-
-func splitDictPart(entry, sep string, part int) (string, bool) {
-	sepIdx := strings.Index(entry, sep)
-	if sepIdx < 0 {
-		return "", false
-	}
-	if part == 0 {
-		return entry[:sepIdx], true
-	}
-	return entry[sepIdx+len(sep):], true
-}
-
-func filterMaskByCodeSet(ids []uint32, valid map[uint32]struct{}, mask []bool) {
-	for i := range mask {
-		if !mask[i] {
-			continue
-		}
-		if _, ok := valid[ids[i]]; !ok {
-			mask[i] = false
-		}
-	}
-}
-
-// RangeExpr filters an int64 timestamp (microseconds) or uint32 bijective column by optional lower/upper bounds.
-// For TIMESTAMP columns, 0 is treated as a null sentinel and excluded when any bound is active.
+// RangeExpr checks Lower <= val <= Upper over numeric/timestamp columns.
 type RangeExpr struct {
 	Column         string
 	Lower          *int64
@@ -348,43 +423,21 @@ func (e RangeExpr) validate(ds *Dataset) error {
 	if !ok {
 		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
 	}
-	if col.Strategy != StrategyTimestamp && col.Strategy != StrategyBijective {
-		return fmt.Errorf("field %q strategy %q does not support integer range", e.Column, col.Strategy)
+	if col.Strategy != StrategyTimestamp && col.Strategy != StrategyNumeric {
+		return fmt.Errorf("field %q strategy %q does not support RangeExpr", e.Column, col.Strategy)
 	}
 	return nil
 }
 
 func (e RangeExpr) evalMask(ds *Dataset, mask []bool) error {
 	col := ds.Columns[e.Column]
-	if col.Strategy == StrategyTimestamp {
+	switch col.Strategy {
+	case StrategyTimestamp:
 		e.evalTimestampRange(col.Int64s, mask)
-		return nil
+	case StrategyNumeric:
+		e.evalNumericRange(col, mask)
 	}
-	e.evalUint32Range(col.Uint32s, mask)
 	return nil
-}
-
-func (e RangeExpr) evalTimestampRange(arr []int64, mask []bool) {
-	for i := range mask {
-		if !mask[i] {
-			continue
-		}
-		v := arr[i]
-		if v == 0 || !inInt64Range(v, e.Lower, e.LowerInclusive, e.Upper, e.UpperInclusive) {
-			mask[i] = false
-		}
-	}
-}
-
-func (e RangeExpr) evalUint32Range(arr []uint32, mask []bool) {
-	for i := range mask {
-		if !mask[i] {
-			continue
-		}
-		if !inInt64Range(int64(arr[i]), e.Lower, e.LowerInclusive, e.Upper, e.UpperInclusive) {
-			mask[i] = false
-		}
-	}
 }
 
 // FloatRangeExpr filters a NUMERIC column by optional lower/upper float64 bounds.
@@ -416,17 +469,95 @@ func (e FloatRangeExpr) evalMask(ds *Dataset, mask []bool) error {
 		var v float64
 		if len(col.Float64s) > 0 {
 			v = col.Float64s[i]
-		} else {
+		} else if len(col.Float32s) > 0 {
 			v = float64(col.Float32s[i])
+		} else {
+			v = float64(col.Int64s[i])
 		}
-		if !inFloat64Range(v, e.Lower, e.LowerInclusive, e.Upper, e.UpperInclusive) {
+		if !isChildFloatLowerSatisfied(v, e.Lower, e.LowerInclusive) || !isChildFloatUpperSatisfied(v, e.Upper, e.UpperInclusive) {
 			mask[i] = false
 		}
 	}
 	return nil
 }
 
-// MapHasKeyExpr matches rows where a SHREDDED_MAP column contains any key in Keys (OR semantics).
+func (e RangeExpr) evalTimestampRange(vals []int64, mask []bool) {
+	for i := range mask {
+		if !mask[i] {
+			continue
+		}
+		v := vals[i]
+		if v == 0 {
+			mask[i] = false
+			continue
+		}
+		if !isLowerSatisfied(v, e.Lower, e.LowerInclusive) || !isUpperSatisfied(v, e.Upper, e.UpperInclusive) {
+			mask[i] = false
+		}
+	}
+}
+
+func (e RangeExpr) evalNumericRange(col ColumnValue, mask []bool) {
+	for i := range mask {
+		if !mask[i] {
+			continue
+		}
+		var f float64
+		switch {
+		case len(col.Float32s) > 0:
+			f = float64(col.Float32s[i])
+		case len(col.Float64s) > 0:
+			f = col.Float64s[i]
+		case len(col.Int64s) > 0:
+			f = float64(col.Int64s[i])
+		}
+		if !isFloatLowerSatisfied(f, e.Lower, e.LowerInclusive) || !isFloatUpperSatisfied(f, e.Upper, e.UpperInclusive) {
+			mask[i] = false
+		}
+	}
+}
+
+func isLowerSatisfied(v int64, lower *int64, inc bool) bool {
+	if lower == nil {
+		return true
+	}
+	if inc {
+		return v >= *lower
+	}
+	return v > *lower
+}
+
+func isUpperSatisfied(v int64, upper *int64, inc bool) bool {
+	if upper == nil {
+		return true
+	}
+	if inc {
+		return v <= *upper
+	}
+	return v < *upper
+}
+
+func isFloatLowerSatisfied(f float64, lower *int64, inc bool) bool {
+	if lower == nil {
+		return true
+	}
+	if inc {
+		return f >= float64(*lower)
+	}
+	return f > float64(*lower)
+}
+
+func isFloatUpperSatisfied(f float64, upper *int64, inc bool) bool {
+	if upper == nil {
+		return true
+	}
+	if inc {
+		return f <= float64(*upper)
+	}
+	return f < float64(*upper)
+}
+
+// MapHasKeyExpr checks that a SHREDDED_MAP column contains at least one of Keys.
 type MapHasKeyExpr struct {
 	Column string
 	Keys   []string
@@ -444,49 +575,45 @@ func (e MapHasKeyExpr) validate(ds *Dataset) error {
 }
 
 func (e MapHasKeyExpr) evalMask(ds *Dataset, mask []bool) error {
-	smap := ds.Columns[e.Column].ShreddedMap
-	hit := make([]bool, len(mask))
+	sm := ds.Columns[e.Column].ShreddedMap
+	unionHit := make([]bool, len(mask))
 	for _, k := range e.Keys {
-		if entry, ok := smap[k]; ok {
-			markShreddedKeyPresent(entry, hit)
+		entry, ok := sm[k]
+		if !ok {
+			continue
 		}
+		evalShreddedKeyPresence(entry, unionHit)
 	}
-	intersectMask(mask, hit)
+	intersectMask(mask, unionHit)
 	return nil
 }
 
-func markShreddedKeyPresent(entry ShreddedKey, hit []bool) {
+func evalShreddedKeyPresence(entry ShreddedKey, unionHit []bool) {
 	switch entry.Kind {
 	case ShredConstFull:
-		for i := range hit {
-			hit[i] = true
+		for i := range unionHit {
+			unionHit[i] = true
 		}
 	case ShredConstMask:
-		for i, b := range entry.Mask {
-			if b {
-				hit[i] = true
+		for i, v := range entry.Mask {
+			if v {
+				unionHit[i] = true
 			}
 		}
 	case ShredDenseDict:
-		for i, c := range entry.Dict.IDs {
-			if c != 0 {
-				hit[i] = true
+		for i, id := range entry.Dict.IDs {
+			if id != 0 {
+				unionHit[i] = true
 			}
 		}
 	case ShredSparseCOO:
 		for _, r := range entry.Rows {
-			hit[r] = true
+			unionHit[r] = true
 		}
 	}
 }
 
-func intersectMask(mask, hit []bool) {
-	for i := range mask {
-		mask[i] = mask[i] && hit[i]
-	}
-}
-
-// MapKVExpr matches rows where a SHREDDED_MAP column has Key == Value.
+// MapKVExpr checks that a SHREDDED_MAP column contains key Key with exact value Value.
 type MapKVExpr struct {
 	Column string
 	Key    string
@@ -622,460 +749,206 @@ func (e ChildMatchExpr) evalMask(ds *Dataset, mask []bool) error {
 		clear(mask)
 		return nil
 	}
-	if len(e.Clauses) == 0 {
-		markAllChildParents(tbl.RowIDs, mask)
-		return nil
-	}
-	compiled, ok, err := compileChildClauses(&tbl, e.Clauses)
-	if err != nil {
-		return err
-	}
-	if !ok {
+	compiled, allMatch := compileChildClauses(&tbl, e.Clauses)
+	if !allMatch {
 		clear(mask)
 		return nil
 	}
-	evalCompiledChildClauses(&tbl, compiled, mask)
+	activeParents := countActiveParents(mask)
+	if activeParents == 0 {
+		return nil
+	}
+	hit := evaluateChildRows(&tbl, compiled, mask)
+	intersectMask(mask, hit)
 	return nil
 }
 
-func markAllChildParents(rowIDs []uint32, mask []bool) {
-	hit := make([]bool, len(mask))
-	for _, rid := range rowIDs {
-		hit[rid] = true
+func countActiveParents(mask []bool) int {
+	active := 0
+	for _, v := range mask {
+		if v {
+			active++
+		}
 	}
-	intersectMask(mask, hit)
+	return active
 }
 
-func compileChildClauses(tbl *ChildTable, clauses []ChildClause) ([]compiledChildClause, bool, error) {
+func evaluateChildRows(tbl *ChildTable, compiled []compiledChildClause, mask []bool) []bool {
+	hit := make([]bool, len(mask))
+	for cIdx := 0; cIdx < tbl.Count; cIdx++ {
+		pRow := int(tbl.RowIDs[cIdx])
+		if !mask[pRow] || hit[pRow] {
+			continue
+		}
+		if matchAllChildClauses(compiled, cIdx) {
+			hit[pRow] = true
+		}
+	}
+	return hit
+}
+
+func matchAllChildClauses(compiled []compiledChildClause, cIdx int) bool {
+	for i := range compiled {
+		if !evalOneChildClause(&compiled[i], cIdx) {
+			return false
+		}
+	}
+	return true
+}
+
+func compileChildClauses(tbl *ChildTable, clauses []ChildClause) ([]compiledChildClause, bool) {
 	compiled := make([]compiledChildClause, 0, len(clauses))
 	for _, cl := range clauses {
-		cc, ok, err := compileChildClause(tbl.Columns[cl.Column], cl)
-		if err != nil || !ok {
-			return nil, false, err
+		col := tbl.Columns[cl.Column]
+		c := compiledChildClause{
+			col:   col,
+			op:    cl.Op,
+			lower: cl.Lower, loInc: cl.LowerInclusive,
+			upper: cl.Upper, hiInc: cl.UpperInclusive,
 		}
-		compiled = append(compiled, cc)
+		if !compileClauseValues(&c, col, cl) {
+			return nil, false
+		}
+		compiled = append(compiled, c)
 	}
-	return compiled, true, nil
+	return compiled, true
 }
 
-func compileChildClause(col ColumnValue, cl ChildClause) (compiledChildClause, bool, error) {
-	cc := compiledChildClause{
-		col: col, op: cl.Op,
-		lower: cl.Lower, loInc: cl.LowerInclusive,
-		upper: cl.Upper, hiInc: cl.UpperInclusive,
-	}
+func compileClauseValues(c *compiledChildClause, col ColumnValue, cl ChildClause) bool {
 	switch cl.Op {
 	case ChildOpEq, ChildOpIn:
-		return compileChildEqIn(cc, cl)
+		return compileEqInClause(c, col, cl.Values)
 	case ChildOpSubstr:
-		return compileChildSubstr(cc, cl)
-	case ChildOpFloatRange:
-		if col.Strategy != StrategyNumeric {
-			return cc, false, fmt.Errorf("child column %q strategy %q does not support FLOAT_RANGE", cl.Column, col.Strategy)
+		if len(cl.Values) > 0 {
+			c.needle = strings.ToLower(cl.Values[0])
 		}
-		return cc, true, nil
+		return true
 	default:
-		return cc, false, fmt.Errorf("unsupported child operator %q", cl.Op)
+		return true
 	}
 }
 
-func compileChildEqIn(cc compiledChildClause, cl ChildClause) (compiledChildClause, bool, error) {
-	switch cc.col.Strategy {
-	case StrategyBounded, StrategyEnum:
-		return compileChildDictIn(cc, cl.Values)
-	case StrategyTextResidual:
-		cc.textSet = make(map[string]struct{}, len(cl.Values))
-		for _, v := range cl.Values {
-			cc.textSet[v] = struct{}{}
-		}
-		return cc, true, nil
-	case StrategyNumeric:
-		cc.numSet = parseFloatSet(cl.Values)
-		return cc, len(cc.numSet) > 0, nil
-	default:
-		return cc, false, fmt.Errorf("child column %q strategy %q does not support %s", cl.Column, cc.col.Strategy, cl.Op)
+func compileEqInClause(c *compiledChildClause, col ColumnValue, vals []string) bool {
+	if col.Dict != nil {
+		return compileDictCodes(c, col.Dict, vals)
 	}
+	if len(col.Strings) > 0 {
+		c.textSet = make(map[string]struct{}, len(vals))
+		for _, v := range vals {
+			c.textSet[v] = struct{}{}
+		}
+		return true
+	}
+	if len(col.Float32s) > 0 || len(col.Float64s) > 0 {
+		c.numSet = make(map[float64]struct{}, len(vals))
+		for _, v := range vals {
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				c.numSet[f] = struct{}{}
+			}
+		}
+		return len(c.numSet) > 0
+	}
+	return true
 }
 
-func compileChildDictIn(cc compiledChildClause, values []string) (compiledChildClause, bool, error) {
-	if cc.col.Dict == nil || len(values) == 0 {
-		return cc, false, nil
-	}
-	if len(values) == 1 {
-		code, ok := cc.col.Dict.Vocab[values[0]]
+func compileDictCodes(c *compiledChildClause, dc *DictColumn, vals []string) bool {
+	if len(vals) == 1 {
+		code, ok := dc.Vocab[vals[0]]
 		if !ok {
-			return cc, false, nil
-		}
-		cc.single, cc.hasOne = code, true
-		return cc, true, nil
-	}
-	cc.codeSet = resolveDictCodes(cc.col.Dict.Vocab, values)
-	return cc, len(cc.codeSet) > 0, nil
-}
-
-func compileChildSubstr(cc compiledChildClause, cl ChildClause) (compiledChildClause, bool, error) {
-	if cc.col.Strategy != StrategyTextResidual && cc.col.Strategy != StrategyBounded {
-		return cc, false, fmt.Errorf("child column %q strategy %q does not support SUBSTR", cl.Column, cc.col.Strategy)
-	}
-	if len(cl.Values) == 0 {
-		return cc, false, nil
-	}
-	cc.needle = strings.ToLower(cl.Values[0])
-	if cc.col.Strategy == StrategyBounded {
-		if cc.col.Dict == nil {
-			return cc, false, nil
-		}
-		cc.codeSet = matchDictSubstrCodes(cc.col.Dict.Rev, cc.needle)
-		return cc, len(cc.codeSet) > 0, nil
-	}
-	return cc, true, nil
-}
-
-func resolveDictCodes(vocab map[string]uint32, values []string) map[uint32]struct{} {
-	codes := make(map[uint32]struct{}, len(values))
-	for _, v := range values {
-		if code, ok := vocab[v]; ok {
-			codes[code] = struct{}{}
-		}
-	}
-	return codes
-}
-
-func parseFloatSet(values []string) map[float64]struct{} {
-	out := make(map[float64]struct{}, len(values))
-	for _, v := range values {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			out[f] = struct{}{}
-		}
-	}
-	return out
-}
-
-func matchDictSubstrCodes(rev []string, needle string) map[uint32]struct{} {
-	codes := make(map[uint32]struct{})
-	for idx, s := range rev {
-		if strings.Contains(strings.ToLower(s), needle) {
-			codes[uint32(idx+1)] = struct{}{}
-		}
-	}
-	return codes
-}
-
-func evalCompiledChildClauses(tbl *ChildTable, compiled []compiledChildClause, mask []bool) {
-	hit := make([]bool, len(mask))
-	for j := 0; j < tbl.Count; j++ {
-		rid := tbl.RowIDs[j]
-		if !mask[rid] || hit[rid] {
-			continue
-		}
-		if childRowMatchesAll(compiled, j) {
-			hit[rid] = true
-		}
-	}
-	copy(mask, hit)
-}
-
-func childRowMatchesAll(compiled []compiledChildClause, row int) bool {
-	for k := range compiled {
-		if !compiled[k].matchesRow(row) {
 			return false
 		}
+		c.single = code
+		c.hasOne = true
+		return true
 	}
-	return true
-}
-
-func (cc *compiledChildClause) matchesRow(j int) bool {
-	switch cc.op {
-	case ChildOpEq, ChildOpIn:
-		return cc.matchesEqIn(j)
-	case ChildOpSubstr:
-		return cc.matchesSubstr(j)
-	case ChildOpFloatRange:
-		return inFloat64Range(colFloatAt(cc.col, j), cc.lower, cc.loInc, cc.upper, cc.hiInc)
-	default:
-		return false
-	}
-}
-
-func (cc *compiledChildClause) matchesEqIn(j int) bool {
-	switch cc.col.Strategy {
-	case StrategyBounded, StrategyEnum:
-		id := cc.col.Dict.IDs[j]
-		if cc.hasOne {
-			return id == cc.single
-		}
-		_, ok := cc.codeSet[id]
-		return ok
-	case StrategyTextResidual:
-		_, ok := cc.textSet[cc.col.Strings[j]]
-		return ok
-	case StrategyNumeric:
-		_, ok := cc.numSet[colFloatAt(cc.col, j)]
-		return ok
-	default:
-		return false
-	}
-}
-
-func (cc *compiledChildClause) matchesSubstr(j int) bool {
-	if cc.col.Strategy == StrategyTextResidual {
-		return strings.Contains(strings.ToLower(cc.col.Strings[j]), cc.needle)
-	}
-	_, ok := cc.codeSet[cc.col.Dict.IDs[j]]
-	return ok
-}
-
-func colFloatAt(col ColumnValue, j int) float64 {
-	if len(col.Float64s) > 0 {
-		return col.Float64s[j]
-	}
-	return float64(col.Float32s[j])
-}
-
-func evalUUIDIn(col ColumnValue, values []string, mask []bool) error {
-	if col.UUIDIndex != nil {
-		evalUUIDIndexed(col.UUIDIndex, values, mask)
-		return nil
-	}
-	evalUUIDScan(col.UUIDs, values, mask)
-	return nil
-}
-
-func evalUUIDIndexed(idx map[[16]byte]int, values []string, mask []bool) {
-	hits := make([]bool, len(mask))
-	matched := false
-	for _, s := range values {
-		u, err := parseUUID(s)
-		if err != nil {
-			continue
-		}
-		if row, ok := idx[u]; ok && mask[row] {
-			hits[row] = true
-			matched = true
-		}
-	}
-	if !matched {
-		clear(mask)
-		return
-	}
-	copy(mask, hits)
-}
-
-func evalUUIDScan(uuids [][16]byte, values []string, mask []bool) {
-	want := make(map[[16]byte]struct{}, len(values))
-	for _, s := range values {
-		if u, err := parseUUID(s); err == nil {
-			want[u] = struct{}{}
-		}
-	}
-	if len(want) == 0 {
-		clear(mask)
-		return
-	}
-	for i := range mask {
-		if !mask[i] {
-			continue
-		}
-		if _, ok := want[uuids[i]]; !ok {
-			mask[i] = false
-		}
-	}
-}
-
-func evalDictIn(dc *DictColumn, values []string, mask []bool) error {
-	if dc == nil {
-		clear(mask)
-		return nil
-	}
-	if len(values) == 1 {
-		evalDictSingle(dc, values[0], mask)
-		return nil
-	}
-	if len(values) <= 8 {
-		evalDictSmall(dc, values, mask)
-		return nil
-	}
-	valid := resolveDictCodes(dc.Vocab, values)
-	if len(valid) == 0 {
-		clear(mask)
-		return nil
-	}
-	filterMaskByCodeSet(dc.IDs, valid, mask)
-	return nil
-}
-
-func evalDictSingle(dc *DictColumn, val string, mask []bool) {
-	code, ok := dc.Vocab[val]
-	if !ok {
-		clear(mask)
-		return
-	}
-	for i := range mask {
-		if mask[i] && dc.IDs[i] != code {
-			mask[i] = false
-		}
-	}
-}
-
-func evalDictSmall(dc *DictColumn, values []string, mask []bool) {
-	var codes [8]uint32
-	n := 0
-	for _, v := range values {
+	c.codeSet = make(map[uint32]struct{}, len(vals))
+	for _, v := range vals {
 		if code, ok := dc.Vocab[v]; ok {
-			codes[n] = code
-			n++
+			c.codeSet[code] = struct{}{}
 		}
 	}
-	if n == 0 {
-		clear(mask)
-		return
-	}
-	for i := range mask {
-		if mask[i] && !containsUint32(codes[:n], dc.IDs[i]) {
-			mask[i] = false
-		}
+	return len(c.codeSet) > 0
+}
+
+func evalOneChildClause(c *compiledChildClause, cIdx int) bool {
+	switch c.op {
+	case ChildOpEq, ChildOpIn:
+		return evalChildEqIn(c, cIdx)
+	case ChildOpSubstr:
+		return evalChildSubstr(c, cIdx)
+	case ChildOpFloatRange:
+		return evalChildFloatRange(c, cIdx)
+	default:
+		return true
 	}
 }
 
-func containsUint32(slice []uint32, target uint32) bool {
-	for _, v := range slice {
-		if v == target {
-			return true
+func evalChildEqIn(c *compiledChildClause, cIdx int) bool {
+	if c.col.Dict != nil {
+		id := c.col.Dict.IDs[cIdx]
+		if c.hasOne {
+			return id == c.single
 		}
+		_, ok := c.codeSet[id]
+		return ok
 	}
-	return false
-}
-
-func evalBoolStringIn(bools []bool, values []string, mask []bool) error {
-	var wantTrue, wantFalse bool
-	for _, v := range values {
-		switch strings.ToLower(v) {
-		case "true", "1":
-			wantTrue = true
-		case "false", "0":
-			wantFalse = true
-		}
+	if len(c.col.Strings) > 0 {
+		_, ok := c.textSet[c.col.Strings[cIdx]]
+		return ok
 	}
-	if !wantTrue && !wantFalse {
-		clear(mask)
-		return nil
-	}
-	if wantTrue && wantFalse {
-		return nil
-	}
-	target := wantTrue
-	for i := range mask {
-		if mask[i] && bools[i] != target {
-			mask[i] = false
-		}
-	}
-	return nil
-}
-
-func evalUint32In(arr []uint32, values []string, mask []bool) error {
-	want := make(map[uint32]struct{}, len(values))
-	for _, v := range values {
-		u, err := strconv.ParseUint(v, 10, 32)
-		if err != nil {
-			continue
-		}
-		want[uint32(u)] = struct{}{}
-	}
-	if len(want) == 0 {
-		clear(mask)
-		return nil
-	}
-	for i := range mask {
-		if mask[i] {
-			if _, ok := want[arr[i]]; !ok {
-				mask[i] = false
-			}
-		}
-	}
-	return nil
-}
-
-func evalTextIn(arr []string, values []string, mask []bool) error {
-	want := make(map[string]struct{}, len(values))
-	for _, v := range values {
-		want[v] = struct{}{}
-	}
-	for i := range mask {
-		if mask[i] {
-			if _, ok := want[arr[i]]; !ok {
-				mask[i] = false
-			}
-		}
-	}
-	return nil
-}
-
-func evalNumericIn(col ColumnValue, values []string, mask []bool) error {
-	want := make(map[float64]struct{}, len(values))
-	for _, v := range values {
-		f, err := strconv.ParseFloat(v, 64)
-		if err != nil {
-			continue
-		}
-		want[f] = struct{}{}
-	}
-	if len(want) == 0 {
-		clear(mask)
-		return nil
-	}
-	for i := range mask {
-		if !mask[i] {
-			continue
-		}
-		var v float64
-		if len(col.Float64s) > 0 {
-			v = col.Float64s[i]
-		} else {
-			v = float64(col.Float32s[i])
-		}
-		if _, ok := want[v]; !ok {
-			mask[i] = false
-		}
-	}
-	return nil
-}
-
-func inInt64Range(v int64, lo *int64, loInc bool, hi *int64, hiInc bool) bool {
-	if lo != nil {
-		if loInc && v < *lo {
-			return false
-		}
-		if !loInc && v <= *lo {
-			return false
-		}
-	}
-	if hi != nil {
-		if hiInc && v > *hi {
-			return false
-		}
-		if !hiInc && v >= *hi {
-			return false
-		}
+	if len(c.col.Float32s) > 0 {
+		_, ok := c.numSet[float64(c.col.Float32s[cIdx])]
+		return ok
 	}
 	return true
 }
 
-func inFloat64Range(v float64, lo *float64, loInc bool, hi *float64, hiInc bool) bool {
-	if lo != nil {
-		if loInc && v < *lo {
-			return false
-		}
-		if !loInc && v <= *lo {
-			return false
+func evalChildSubstr(c *compiledChildClause, cIdx int) bool {
+	if len(c.col.Strings) <= cIdx {
+		return false
+	}
+	return strings.Contains(strings.ToLower(c.col.Strings[cIdx]), c.needle)
+}
+
+func evalChildFloatRange(c *compiledChildClause, cIdx int) bool {
+	var f float64
+	if len(c.col.Float32s) > 0 {
+		f = float64(c.col.Float32s[cIdx])
+	} else if len(c.col.Float64s) > 0 {
+		f = c.col.Float64s[cIdx]
+	} else {
+		return false
+	}
+	if !isChildFloatLowerSatisfied(f, c.lower, c.loInc) {
+		return false
+	}
+	return isChildFloatUpperSatisfied(f, c.upper, c.hiInc)
+}
+
+func isChildFloatLowerSatisfied(f float64, lower *float64, inc bool) bool {
+	if lower == nil {
+		return true
+	}
+	if inc {
+		return f >= *lower
+	}
+	return f > *lower
+}
+
+func isChildFloatUpperSatisfied(f float64, upper *float64, inc bool) bool {
+	if upper == nil {
+		return true
+	}
+	if inc {
+		return f <= *upper
+	}
+	return f < *upper
+}
+
+func intersectMask(dst, src []bool) {
+	for i := range dst {
+		if dst[i] && !src[i] {
+			dst[i] = false
 		}
 	}
-	if hi != nil {
-		if hiInc && v > *hi {
-			return false
-		}
-		if !hiInc && v >= *hi {
-			return false
-		}
-	}
-	return true
 }

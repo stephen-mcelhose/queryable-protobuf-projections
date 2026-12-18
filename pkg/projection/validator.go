@@ -6,13 +6,22 @@ import (
 	"strings"
 )
 
-type walkContext struct {
-	protoPrefix     string
-	jsonPrefix      []string
-	repeatedRoot    string
-	repeatedJSONKey string
-	subtableBranch  string
-	subtableJSONKey string
+// CompilePlan validates a sidecar Manifest against a pure SchemaTree (fail-closed)
+// and emits a CompiledPlan ready for Encode.
+func CompilePlan(tree SchemaTree, manifest Manifest, reg *BijectiveRegistry) (CompiledPlan, error) {
+	if err := validateManifestHeader(manifest); err != nil {
+		return CompiledPlan{}, err
+	}
+	compiler := newPlanCompiler(manifest, reg)
+	compiler.walkTree(tree.Fields)
+	return compiler.buildPlan(tree.RootShortName)
+}
+
+func validateManifestHeader(m Manifest) error {
+	if m.Profile == "" || m.RootMessage == "" || m.Fields == nil {
+		return fmt.Errorf("manifest must define profile, root_message, and fields")
+	}
+	return nil
 }
 
 type planCompiler struct {
@@ -27,32 +36,28 @@ type planCompiler struct {
 	visited  int
 }
 
-// CompilePlan validates a sidecar Manifest against a pure SchemaTree (fail-closed)
-// and emits a CompiledPlan ready for Encode.
-func CompilePlan(tree SchemaTree, manifest Manifest, reg *BijectiveRegistry) (CompiledPlan, error) {
-	if manifest.Profile == "" || manifest.RootMessage == "" || manifest.Fields == nil {
-		return CompiledPlan{}, fmt.Errorf("manifest must define profile, root_message, and fields")
-	}
+func newPlanCompiler(manifest Manifest, reg *BijectiveRegistry) *planCompiler {
 	if reg == nil {
 		reg = NewRegistry()
 	}
-	pc := &planCompiler{
+	return &planCompiler{
 		manifest: manifest,
 		reg:      reg,
 		used:     make(map[string]struct{}, len(manifest.Fields)),
 	}
-	pc.walk(tree.Fields, walkContext{})
-	if err := pc.finalizeErrors(); err != nil {
-		return CompiledPlan{}, err
-	}
-	return CompiledPlan{
-		Profile:            manifest.Profile,
-		RootShortName:      tree.RootShortName,
-		Columns:            pc.columns,
-		DerivedPaths:       pc.derived,
-		IgnoredPaths:       pc.ignored,
-		VisitedProtoFields: pc.visited,
-	}, nil
+}
+
+func (pc *planCompiler) walkTree(fields []SchemaField) {
+	pc.walk(fields, walkContext{})
+}
+
+type walkContext struct {
+	protoPrefix     string
+	jsonPrefix      []string
+	repeatedRoot    string
+	repeatedJSONKey string
+	subtableBranch  string
+	subtableJSONKey string
 }
 
 func (pc *planCompiler) walk(fields []SchemaField, ctx walkContext) {
@@ -65,9 +70,9 @@ func (pc *planCompiler) walk(fields []SchemaField, ctx walkContext) {
 		}
 		if f.IsMessage && !f.IsWellKnown && !f.IsMap && !f.IsRecursive {
 			pc.walk(f.Children, nextCtx)
-		} else {
-			pc.untagged = append(pc.untagged, nextCtx.protoPrefix)
+			continue
 		}
+		pc.untagged = append(pc.untagged, nextCtx.protoPrefix)
 	}
 }
 
@@ -118,6 +123,20 @@ func (pc *planCompiler) recordTaggedField(ctx walkContext, f SchemaField, tag Fi
 			IsMap:           f.IsMap,
 		})
 	}
+}
+
+func (pc *planCompiler) buildPlan(rootShortName string) (CompiledPlan, error) {
+	if err := pc.finalizeErrors(); err != nil {
+		return CompiledPlan{}, err
+	}
+	return CompiledPlan{
+		Profile:            pc.manifest.Profile,
+		RootShortName:      rootShortName,
+		Columns:            pc.columns,
+		DerivedPaths:       pc.derived,
+		IgnoredPaths:       pc.ignored,
+		VisitedProtoFields: pc.visited,
+	}, nil
 }
 
 func (pc *planCompiler) finalizeErrors() error {
