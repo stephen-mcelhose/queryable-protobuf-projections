@@ -56,7 +56,7 @@ Encoded N=<rows> profile=telemetry_demo bytes=<bytes> (<B/rec> B/rec) in <ms> ms
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --event-id <value>
   ```
-- **`batch_group` (`BOUNDED`):**
+- **`batch_group` (`DICT`):**
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --batch-group <value>
   ```
@@ -68,7 +68,7 @@ Encoded N=<rows> profile=telemetry_demo bytes=<bytes> (<B/rec> B/rec) in <ms> ms
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --entity-source <value>
   ```
-- **`entity.id` (`BOUNDED`):**
+- **`entity.id` (`DICT`):**
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --entity-id <value>
   ```
@@ -87,7 +87,7 @@ Encoded N=<rows> profile=telemetry_demo bytes=<bytes> (<B/rec> B/rec) in <ms> ms
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --annotations <key>=<value>
   ```
-- **`readings.metric_code` (`BOUNDED`):**
+- **`readings.metric_code` (`DICT`):**
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --readings-metric-code <value>
   ```
@@ -95,7 +95,7 @@ Encoded N=<rows> profile=telemetry_demo bytes=<bytes> (<B/rec> B/rec) in <ms> ms
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --readings-numeric-value-min 50.0
   ```
-- **`readings.categorical.label` (`BOUNDED`):**
+- **`readings.categorical.label` (`DICT`):**
   ```bash
   go run ./cmd/telemetry-qpp search --bin out/telemetry_demo.bin --readings-categorical-label <value>
   ```

@@ -66,7 +66,7 @@ func TestInitManifest_ScaffoldContracts(t *testing.T) {
 				require.Equal(t, "NUMERIC (precision=f32)", hintMap["reading_value"].SuggestedStrategy)
 				require.Equal(t, string(projection.StrategyEnum), hintMap["status"].SuggestedStrategy)
 				require.Equal(t, string(projection.StrategyTextResidual), hintMap["user_note"].SuggestedStrategy)
-				require.Equal(t, "BIJECTIVE (or BOUNDED)", hintMap["group_instance"].SuggestedStrategy)
+				require.Equal(t, "BIJECTIVE (or DICT)", hintMap["group_instance"].SuggestedStrategy)
 			},
 			assertTags: func(t *testing.T, tags map[string]projection.FieldTag) {
 				for path, tag := range tags {

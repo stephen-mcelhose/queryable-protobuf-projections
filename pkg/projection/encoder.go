@@ -139,7 +139,7 @@ func (e *projectionEncoder) encodeColumn(col ColumnSpec, values []any) error {
 	case StrategyEnum:
 		e.writer.writeEnum(values, col.Options)
 		return nil
-	case StrategyBounded:
+	case StrategyDict, StrategyDictionary, StrategyBounded:
 		e.writer.writeDict(values)
 		return nil
 	case StrategyNumeric:

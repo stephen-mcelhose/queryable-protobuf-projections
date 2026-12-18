@@ -20,6 +20,8 @@ class EncodingStrategy(IntEnum):
     NUMERIC = 1
     ENUM = 2
     BOUNDED = 3
+    DICT = 3
+    DICTIONARY = 3
     BIJECTIVE = 4
     TIMESTAMP = 5
     UUID = 6
@@ -30,6 +32,9 @@ class EncodingStrategy(IntEnum):
 
 
 STRATEGY_BY_NAME: dict[str, EncodingStrategy] = {s.name: s for s in EncodingStrategy}
+STRATEGY_BY_NAME["DICT"] = EncodingStrategy.DICT
+STRATEGY_BY_NAME["DICTIONARY"] = EncodingStrategy.DICTIONARY
+STRATEGY_BY_NAME["BOUNDED"] = EncodingStrategy.BOUNDED
 
 MAGIC_QPP = b"QPP\x00\x00\x00\x00\x01"
 

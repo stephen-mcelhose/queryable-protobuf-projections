@@ -159,7 +159,7 @@ func TestCompilePlan_OptionPassThroughAndPartitioning(t *testing.T) {
 		colMap[c.ProtoPath] = c
 	}
 
-	require.Equal(t, StrategyBounded, colMap["readings.metric_code"].Strategy, "DICTIONARY should normalize to StrategyBounded")
+	require.Equal(t, StrategyDict, colMap["readings.metric_code"].Strategy, "DICTIONARY should normalize to StrategyDict")
 
 	// Root column options
 	require.Equal(t, "pair_u32", colMap["group_instance"].Options["codec"])
