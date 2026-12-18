@@ -13,19 +13,35 @@ func Compile(ds *projection.Dataset, filter string) (projection.Expr, error) {
 	if ds == nil {
 		return nil, fmt.Errorf("dataset must not be nil")
 	}
-	if strings.TrimSpace(filter) == "" {
+	if isBlankFilter(filter) {
 		return projection.MatchAll(), nil
 	}
+	filterCompiler := newFilterCompiler(ds)
+	return filterCompiler.compileFilter(filter)
+}
+
+func isBlankFilter(filter string) bool {
+	return strings.TrimSpace(filter) == ""
+}
+
+type filterCompiler struct {
+	ds *projection.Dataset
+}
+
+func newFilterCompiler(ds *projection.Dataset) *filterCompiler {
+	return &filterCompiler{ds: ds}
+}
+
+func (fc *filterCompiler) compileFilter(filter string) (projection.Expr, error) {
 	toks, err := newLexer(filter).tokenize()
 	if err != nil {
 		return nil, err
 	}
-	parser := newParser(ds, toks)
-	expr, err := parser.parse()
+	expr, err := newParser(fc.ds, toks).parse()
 	if err != nil {
 		return nil, err
 	}
-	if err := projection.ValidateExpr(ds, expr); err != nil {
+	if err := projection.ValidateExpr(fc.ds, expr); err != nil {
 		return nil, err
 	}
 	return expr, nil
