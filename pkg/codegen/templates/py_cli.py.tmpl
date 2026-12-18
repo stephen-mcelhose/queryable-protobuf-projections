@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Generated thin stdlib argparse CLI for profile {{quote .Profile}} ({{.RootShortName}})."""
+
+from __future__ import annotations
+
+import argparse
+
+from {{.ModuleName}}_projection import Filter, load, search, search_aip160
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description={{quote (printf "Query %s (%s) QPP binary projection" .RootShortName .Profile)}})
+    p.add_argument("--bin", type=str, default="-", help="Path to QPP .bin artifact ('-' for stdin)")
+    p.add_argument("--filter", type=str, default="", help="AIP-160 filter expression")
+    p.add_argument("--limit", type=int, default=10)
+{{- range .Fields}}
+{{- if eq .Kind "numeric"}}
+    p.add_argument("--{{.FlagName}}-min", type=float, default=None)
+    p.add_argument("--{{.FlagName}}-max", type=float, default=None)
+{{- else if eq .Kind "text_residual"}}
+    p.add_argument("--{{.FlagName}}-contains", type=str, default="")
+{{- else if eq .Kind "timestamp"}}
+    p.add_argument("--{{.FlagName}}-after", type=str, default="")
+    p.add_argument("--{{.FlagName}}-before", type=str, default="")
+{{- else if eq .Kind "shredded_map"}}
+    p.add_argument("--{{.FlagName}}-key", action="append", default=[])
+    p.add_argument("--{{.FlagName}}", action="append", default=[], help="key=value")
+{{- else if eq .Kind "presence_bit"}}
+    p.add_argument("--include-{{.FlagName}}", action="store_true")
+{{- else}}
+    p.add_argument("--{{.FlagName}}", action="append", default=[])
+{{- end}}
+{{- end}}
+    args = p.parse_args()
+    ds = load(args.bin)
+    if args.filter.strip():
+        ids, us = search_aip160(ds, args.filter)
+    else:
+        flt = Filter(
+{{- range .Fields}}
+{{- if eq .Kind "numeric"}}
+            {{.PyName}}_min=args.{{.PyArg}}_min,
+            {{.PyName}}_max=args.{{.PyArg}}_max,
+{{- else if eq .Kind "text_residual"}}
+            {{.PyName}}_contains=args.{{.PyArg}}_contains,
+{{- else if eq .Kind "timestamp"}}
+            {{.PyName}}_after=args.{{.PyArg}}_after,
+            {{.PyName}}_before=args.{{.PyArg}}_before,
+{{- else if eq .Kind "shredded_map"}}
+            {{.PyName}}_keys=args.{{.PyArg}}_key,
+            {{.PyName}}_kv=dict(kv.split("=", 1) for kv in args.{{.PyArg}} if "=" in kv),
+{{- else if eq .Kind "presence_bit"}}
+            include_{{.PyName}}=args.include_{{.PyArg}},
+{{- else}}
+            {{.PyName}}=args.{{.PyArg}},
+{{- end}}
+{{- end}}
+        )
+        ids, us = search(ds, flt)
+    print(f"Matched {len(ids)} / {ds['n']} rows in {us:.1f} us (profile={ds['profile']})")
+    for oid in ids[: args.limit]:
+        print(f"  {oid}")
+
+
+if __name__ == "__main__":
+    main()

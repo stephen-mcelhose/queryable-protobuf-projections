@@ -1,0 +1,119 @@
+# Operator Runbook: `{{.CLIName}}` (`{{.Profile}}`)
+
+## Goal
+
+Encode and query `{{.RootShortName}}` records using the generated `{{.Profile}}` projection (`{{.ActiveCount}}` active columns, `{{.DerivedCount}}` derived, `{{.IgnoredCount}}` ignored), and verify every projected strategy plus fail-closed rejection on `IGNORED` fields.
+
+## Preconditions
+
+Complete every check from this generated directory before Step 1.
+
+1. **Go `1.24+`:** Required to run the generated CLI.
+   ```bash
+   go version
+   ```
+   **Expected output:** `go version go1.24` or newer.
+
+2. **Working directory:** Confirm `./cmd/{{.CLIName}}` exists in your current directory.
+   ```bash
+   ls -d ./cmd/{{.CLIName}}
+   ```
+   **Expected output:** `./cmd/{{.CLIName}}`
+
+3. **Input artifacts:** Ensure your compiled `FileDescriptorSet` (`<schema.pb>`), validated `<manifest.json>`, and input JSON corpus (`<records.json>`) exist on disk.
+   ```bash
+   ls -lh <schema.pb> <manifest.json> <records.json>
+   ```
+   **Expected output:** Non-empty file sizes for all three paths with exit code `0`.
+
+## Steps
+
+### Step 1: Encode Records into a QPP Binary Projection
+
+**Why:** Compiles the JSON corpus into a self-describing binary projection that requires no `.proto` or protobuf runtime at query time.
+
+```bash
+mkdir -p out
+go run ./cmd/{{.CLIName}} encode \
+  --descriptor <schema.pb> \
+  --manifest <manifest.json> \
+  --input <records.json> \
+  --out out/{{.Profile}}.bin
+```
+
+**Expected output:**
+```text
+Encoded N=<rows> profile={{.Profile}} bytes=<bytes> (<B/rec> B/rec) in <ms> ms
+```
+
+**Verify:** Confirm exit code `0` and `out/{{.Profile}}.bin` exists (`ls -lh out/{{.Profile}}.bin`).
+
+### Step 2: Query Every Projected Strategy
+
+**Why:** Confirms each active column decodes and filters cleanly via its generated typed CLI flags.
+{{range .Fields}}
+- **`{{.ProtoPath}}` (`{{.Strategy}}`):**
+{{- if eq .Kind "shredded_map"}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}}-key <key>
+  ```
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}} <key>=<value>
+  ```
+{{- else if eq .Kind "timestamp"}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}}-after 2026-03-01T00:00:00Z --{{.FlagName}}-before 2026-03-08T00:00:00Z
+  ```
+{{- else if eq .Kind "numeric"}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}}-min 50.0
+  ```
+{{- else if eq .Kind "text_residual"}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}}-contains spike
+  ```
+{{- else if eq .Kind "presence_bit"}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --include-{{.FlagName}}
+  ```
+{{- else}}
+  ```bash
+  go run ./cmd/{{$.CLIName}} search --bin out/{{$.Profile}}.bin --{{.FlagName}} <value>
+  ```
+{{- end}}
+{{- end}}
+
+**Expected output (for each query above):**
+```text
+Matched <matched> / <total> rows in <us> us (decode=<ms> ms, profile={{.Profile}})
+  <uuid-1>
+  ...
+```
+
+**Verify:** Confirm each command exits `0` and prints `profile={{.Profile}}` with the expected match count.
+
+### Step 3: Verify Fail-Closed Protection on `IGNORED` Fields
+
+**Why:** Ensures queries referencing unprojected fields fail fast instead of silently returning zero matches.
+
+{{- if .FirstIgnored}}
+
+```bash
+go run ./cmd/{{.CLIName}} search --bin out/{{.Profile}}.bin --filter '{{.FirstIgnored}} = "test"'
+```
+
+**Expected output:**
+```text
+Error: field {{quote .FirstIgnored}} is not present in projection profile {{quote .Profile}} (ignored or unknown)
+```
+
+**Verify:** Confirm non-zero exit status (`echo $?` prints `1`) and the error names {{quote .FirstIgnored}}.
+{{- end}}
+
+## Troubleshooting
+
+| Symptom / Error Signal | Cause | Recovery Command |
+| :--- | :--- | :--- |
+| `stat ./cmd/{{.CLIName}}: no such file or directory` | Running outside the generated output directory. | `cd` into the directory containing `./cmd/{{.CLIName}}` and re-run. |
+| `open out/{{.Profile}}.bin: no such file or directory` | Step 1 was skipped or wrote to a different `--out` path. | Re-run Step 1 to generate `out/{{.Profile}}.bin`. |
+| `field ... is not present in projection profile {{quote .Profile}}` | Query referenced an `IGNORED` or misspelled proto path. | Check `manifest.json` active fields or update the manifest and re-run `qpp gen`. |

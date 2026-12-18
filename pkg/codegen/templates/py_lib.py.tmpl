@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Generated QPP Python library for profile {{quote .Profile}} ({{.RootShortName}})."""
+
+from __future__ import annotations
+
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from aip160 import compile_aip160
+from codec_registry import parse_iso_us
+from decoder import decode_blob
+from plugins.prefix_pair import register_default_codecs
+from query_ast import (
+    AndExpr, BoolEqExpr, ChildClause, ChildMatchExpr, ColInExpr,
+    Expr, MapHasKeyExpr, MapKVExpr, RangeExpr, eval_expr, extract_uuids, match_all,
+)
+
+ID_COLUMN = {{quote .IDColumn}}
+
+def load(bin_path: Path | str) -> dict[str, Any]:
+    register_default_codecs()
+    if str(bin_path) == "-":
+        return decode_blob(sys.stdin.buffer.read())
+    return decode_blob(Path(bin_path).read_bytes())
+
+
+@dataclass
+class Filter:
+{{- range .Fields}}
+{{- if eq .Kind "numeric"}}
+    {{.PyName}}_min: float | None = None
+    {{.PyName}}_max: float | None = None
+{{- else if eq .Kind "text_residual"}}
+    {{.PyName}}_contains: str = ""
+{{- else if eq .Kind "timestamp"}}
+    {{.PyName}}_after: str = ""
+    {{.PyName}}_before: str = ""
+{{- else if eq .Kind "shredded_map"}}
+    {{.PyName}}_keys: list[str] = field(default_factory=list)
+    {{.PyName}}_kv: dict[str, str] = field(default_factory=dict)
+{{- else if eq .Kind "presence_bit"}}
+    include_{{.PyName}}: bool = False
+{{- else}}
+    {{.PyName}}: list[str] = field(default_factory=list)
+{{- end}}
+{{- end}}
+
+
+def to_expr(flt: Filter) -> Expr:
+    clauses: list[Expr] = []
+{{- range .RootFields}}
+{{- if eq .Kind "timestamp"}}
+    if flt.{{.PyName}}_after or flt.{{.PyName}}_before:
+        clauses.append(RangeExpr(column={{quote .ProtoPath}}, lower=parse_iso_us(flt.{{.PyName}}_after) if flt.{{.PyName}}_after else None, lower_inclusive=True, upper=parse_iso_us(flt.{{.PyName}}_before) if flt.{{.PyName}}_before else None, upper_inclusive=False))
+{{- else if eq .Kind "shredded_map"}}
+    if flt.{{.PyName}}_keys:
+        clauses.append(MapHasKeyExpr(column={{quote .ProtoPath}}, keys=tuple(flt.{{.PyName}}_keys)))
+    for k, v in flt.{{.PyName}}_kv.items():
+        clauses.append(MapKVExpr(column={{quote .ProtoPath}}, key=k, value=v))
+{{- else if eq .Kind "presence_bit"}}
+    if not flt.include_{{.PyName}}:
+        clauses.append(BoolEqExpr(column={{quote .ProtoPath}}, value=False))
+{{- else}}
+    if flt.{{.PyName}}:
+        clauses.append(ColInExpr(column={{quote .ProtoPath}}, values=tuple(flt.{{.PyName}})))
+{{- end}}
+{{- end}}
+{{- range .ChildTables}}
+    cclauses: list[ChildClause] = []
+{{- range .BranchFields}}
+{{- if eq .Kind "numeric"}}
+    if flt.{{.PyName}}_min is not None or flt.{{.PyName}}_max is not None:
+        cclauses.append(ChildClause(column={{quote .ProtoPath}}, op="FLOAT_RANGE", lower=flt.{{.PyName}}_min, lower_inclusive=True, upper=flt.{{.PyName}}_max, upper_inclusive=True))
+{{- else if eq .Kind "text_residual"}}
+    if flt.{{.PyName}}_contains:
+        cclauses.append(ChildClause(column={{quote .ProtoPath}}, op="SUBSTR", values=(flt.{{.PyName}}_contains,)))
+{{- else}}
+    if flt.{{.PyName}}:
+        cclauses.append(ChildClause(column={{quote .ProtoPath}}, op="IN", values=tuple(flt.{{.PyName}})))
+{{- end}}
+{{- end}}
+{{- range .SharedFields}}
+    if cclauses and flt.{{.PyName}}:
+        cclauses.append(ChildClause(column={{quote .ProtoPath}}, op="IN", values=tuple(flt.{{.PyName}})))
+{{- end}}
+    if cclauses:
+        clauses.append(ChildMatchExpr(table={{quote .TableName}}, clauses=tuple(cclauses)))
+{{- end}}
+    if not clauses:
+        return match_all()
+    return clauses[0] if len(clauses) == 1 else AndExpr(tuple(clauses))
+
+
+def search(ds: dict[str, Any], flt: Filter) -> tuple[list[str], float]:
+    t0 = time.perf_counter()
+    rows, _ = eval_expr(ds, to_expr(flt))
+    ids = extract_uuids(ds, ID_COLUMN, rows) if ID_COLUMN else [str(int(r)) for r in rows]
+    return ids, (time.perf_counter() - t0) * 1e6
+
+
+def search_aip160(ds: dict[str, Any], filter_str: str) -> tuple[list[str], float]:
+    t0 = time.perf_counter()
+    rows, _ = eval_expr(ds, compile_aip160(ds, filter_str))
+    ids = extract_uuids(ds, ID_COLUMN, rows) if ID_COLUMN else [str(int(r)) for r in rows]
+    return ids, (time.perf_counter() - t0) * 1e6
