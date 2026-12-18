@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -76,6 +77,9 @@ func newEncodeCmd() *cobra.Command {
 				}
 				statusOut = cmd.ErrOrStderr()
 			} else {
+				if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+					return err
+				}
 				if err := os.WriteFile(outPath, res.Blob, 0o644); err != nil {
 					return err
 				}

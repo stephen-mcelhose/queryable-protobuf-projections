@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/stephen-mcelhose/queryable-protobuf-projections/pkg/codecs"
@@ -103,8 +104,15 @@ func ToExpr(flt Filter) (projection.Expr, error) {
 	if len(flt.AnnotationsKeys) > 0 {
 		clauses = append(clauses, projection.MapHasKeyExpr{Column: "annotations", Keys: flt.AnnotationsKeys})
 	}
-	for k, v := range flt.AnnotationsKV {
-		clauses = append(clauses, projection.MapKVExpr{Column: "annotations", Key: k, Value: v})
+	if len(flt.AnnotationsKV) > 0 {
+		keys := make([]string, 0, len(flt.AnnotationsKV))
+		for k := range flt.AnnotationsKV {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			clauses = append(clauses, projection.MapKVExpr{Column: "annotations", Key: k, Value: flt.AnnotationsKV[k]})
+		}
 	}
 	{
 		var cclauses []projection.ChildClause

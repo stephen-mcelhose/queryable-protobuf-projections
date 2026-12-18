@@ -42,36 +42,20 @@ func (h *Hydrator) GetByID(ctx context.Context, eventID string) ([]byte, bool, e
 	return payload, true, nil
 }
 
-// BatchGetByIDs retrieves full payloads for eventIDs in a single PK IN (...) query,
-// preserving the caller's exact UUID order.
+// BatchGetByIDs retrieves full payloads for eventIDs using chunked PK IN (...) queries,
+// preserving the caller's exact UUID order while staying under SQLite's variable limit.
 func (h *Hydrator) BatchGetByIDs(ctx context.Context, eventIDs []string) ([][]byte, error) {
 	if len(eventIDs) == 0 {
 		return nil, nil
 	}
-	placeholders := make([]string, len(eventIDs))
-	args := make([]any, len(eventIDs))
-	for i, id := range eventIDs {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	query := fmt.Sprintf(`SELECT event_id, payload FROM telemetry_events WHERE event_id IN (%s)`, strings.Join(placeholders, ","))
-	rows, err := h.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
+	const chunkSize = 500
 	byID := make(map[string][]byte, len(eventIDs))
-	for rows.Next() {
-		var id string
-		var payload []byte
-		if err := rows.Scan(&id, &payload); err != nil {
+	for start := 0; start < len(eventIDs); start += chunkSize {
+		end := min(start+chunkSize, len(eventIDs))
+		chunk := eventIDs[start:end]
+		if err := h.fetchChunk(ctx, chunk, byID); err != nil {
 			return nil, err
 		}
-		byID[id] = payload
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 
 	ordered := make([][]byte, 0, len(eventIDs))
@@ -81,4 +65,29 @@ func (h *Hydrator) BatchGetByIDs(ctx context.Context, eventIDs []string) ([][]by
 		}
 	}
 	return ordered, nil
+}
+
+func (h *Hydrator) fetchChunk(ctx context.Context, chunk []string, dst map[string][]byte) error {
+	placeholders := make([]string, len(chunk))
+	args := make([]any, len(chunk))
+	for i, id := range chunk {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := fmt.Sprintf(`SELECT event_id, payload FROM telemetry_events WHERE event_id IN (%s)`, strings.Join(placeholders, ","))
+	rows, err := h.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+		var payload []byte
+		if err := rows.Scan(&id, &payload); err != nil {
+			return err
+		}
+		dst[id] = payload
+	}
+	return rows.Err()
 }
