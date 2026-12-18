@@ -11,7 +11,7 @@ import (
 // into a pure projection.Expr validated against ds. Fails fast on IGNORED or unknown fields.
 func Compile(ds *projection.Dataset, filter string) (projection.Expr, error) {
 	if ds == nil {
-		return nil, fmt.Errorf("dataset must not be nil")
+		return nil, projection.ErrNilDataset
 	}
 	if strings.TrimSpace(filter) == "" {
 		return projection.MatchAll(), nil
@@ -51,7 +51,7 @@ func (p *parser) Parse() (projection.Expr, error) {
 		return nil, err
 	}
 	if p.peek().kind != tokEOF {
-		return nil, fmt.Errorf("unexpected token %q at position %d", p.peek().val, p.peek().pos)
+		return nil, fmt.Errorf("%w: unexpected token %q at position %d", ErrSyntax, p.peek().val, p.peek().pos)
 	}
 	return expr, nil
 }
@@ -157,7 +157,7 @@ func (p *parser) parseParenthesized() (projection.Expr, error) {
 		return nil, err
 	}
 	if p.peek().kind != tokRParen {
-		return nil, fmt.Errorf("expected ')' at position %d", p.peek().pos)
+		return nil, fmt.Errorf("%w: expected ')' at position %d", ErrSyntax, p.peek().pos)
 	}
 	p.next() // consume ')'
 	return inner, nil
@@ -182,7 +182,7 @@ func (p *parser) parseComparison() (projection.Expr, error) {
 func (p *parser) expectIdent(desc string) (string, error) {
 	tok := p.next()
 	if tok.kind != tokIdent {
-		return "", fmt.Errorf("expected %s at position %d, got %q", desc, tok.pos, tok.val)
+		return "", fmt.Errorf("%w: expected %s at position %d, got %q", ErrSyntax, desc, tok.pos, tok.val)
 	}
 	return tok.val, nil
 }
@@ -190,7 +190,7 @@ func (p *parser) expectIdent(desc string) (string, error) {
 func (p *parser) expectOperator(field string) (string, error) {
 	tok := p.next()
 	if tok.kind != tokOp {
-		return "", fmt.Errorf("expected comparison operator after %q at position %d, got %q", field, tok.pos, tok.val)
+		return "", fmt.Errorf("%w: expected comparison operator after %q at position %d, got %q", ErrSyntax, field, tok.pos, tok.val)
 	}
 	return tok.val, nil
 }
@@ -198,7 +198,7 @@ func (p *parser) expectOperator(field string) (string, error) {
 func (p *parser) expectValue(field, op string) (token, error) {
 	tok := p.next()
 	if tok.kind != tokString && tok.kind != tokIdent && tok.kind != tokStar {
-		return token{}, fmt.Errorf("expected value after %q %s at position %d", field, op, tok.pos)
+		return token{}, fmt.Errorf("%w: expected value after %q %s at position %d", ErrSyntax, field, op, tok.pos)
 	}
 	return tok, nil
 }

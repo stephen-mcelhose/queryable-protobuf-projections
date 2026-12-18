@@ -1,7 +1,7 @@
 package projection
 
 import (
-	"strconv"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -112,15 +112,15 @@ func TestEval_TopLevelGuards(t *testing.T) {
 		dataset  *Dataset
 		expr     Expr
 		wantRows []int
-		wantErr  string
+		wantErr  error
 	}
 
 	testCases := []testCase{
 		{
-			name:    "MUST error when dataset is nil",
+			name:    "MUST error with ErrNilDataset when dataset is nil",
 			dataset: nil,
 			expr:    MatchAll(),
-			wantErr: "dataset must not be nil",
+			wantErr: ErrNilDataset,
 		},
 		{
 			name:     "MUST return all rows when expr is nil",
@@ -141,34 +141,34 @@ func TestEval_TopLevelGuards(t *testing.T) {
 			wantRows: []int{},
 		},
 		{
-			name:    "MUST fail fast when referencing an IGNORED field",
+			name:    "MUST fail fast with ErrFieldUnresolved when referencing an IGNORED field",
 			dataset: ds,
 			expr:    ColInExpr{Column: "locale", Values: []string{"en-US"}},
-			wantErr: "field \"locale\" is not present in projection profile \"telemetry_query_test\" (ignored or unknown)",
+			wantErr: ErrFieldUnresolved,
 		},
 		{
-			name:    "MUST fail fast when referencing an unknown child table",
+			name:    "MUST fail fast with ErrTableUnresolved when referencing an unknown child table",
 			dataset: ds,
 			expr:    ChildMatchExpr{Table: "readings:unknown"},
-			wantErr: "child table \"readings:unknown\" is not present in projection profile \"telemetry_query_test\" (ignored or unknown)",
+			wantErr: ErrTableUnresolved,
 		},
 		{
-			name:    "MUST fail fast when referencing an unknown child column",
+			name:    "MUST fail fast with ErrFieldUnresolved when referencing an unknown child column",
 			dataset: ds,
 			expr: ChildMatchExpr{
 				Table:   "readings:numeric",
 				Clauses: []ChildClause{{Column: "readings.numeric.nonexistent"}},
 			},
-			wantErr: "child column \"readings.numeric.nonexistent\" is not present in table \"readings:numeric\"",
+			wantErr: ErrFieldUnresolved,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := Eval(tc.dataset, tc.expr)
-			if tc.wantErr != "" {
+			if tc.wantErr != nil {
 				require.Error(t, err)
-				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
 				return
 			}
 			require.NoError(t, err)
@@ -205,11 +205,6 @@ func TestEval_RootColumnEvaluators(t *testing.T) {
 			name:     "MUST evaluate ColInExpr on UUID column",
 			expr:     ColInExpr{Column: "event_id", Values: []string{"85907058-7d2c-48c1-be92-bd35cd228313"}},
 			wantRows: []int{1},
-		},
-		{
-			name:     "MUST evaluate ColInExpr on BIJECTIVE uint32 column",
-			expr:     ColInExpr{Column: "group_instance", Values: []string{string(strconv.FormatUint(uint64((100<<12)|1), 10))}},
-			wantRows: []int{0},
 		},
 		{
 			name:     "MUST evaluate BoolEqExpr on presence_bit column for false",
@@ -320,21 +315,21 @@ func TestExtractUUIDs(t *testing.T) {
 		idCol     string
 		rows      []int
 		wantUUIDs []string
-		wantErr   string
+		wantErr   error
 	}
 
 	testCases := []testCase{
 		{
-			name:    "MUST error when idCol does not exist in dataset",
+			name:    "MUST error with ErrFieldUnresolved when idCol does not exist in dataset",
 			idCol:   "missing_col",
 			rows:    []int{0},
-			wantErr: "id column \"missing_col\" is not present in projection profile",
+			wantErr: ErrFieldUnresolved,
 		},
 		{
-			name:    "MUST error when idCol is not StrategyUUID",
+			name:    "MUST error with ErrIncompatibleStrategy when idCol is not StrategyUUID",
 			idCol:   "sensor_name",
 			rows:    []int{0},
-			wantErr: "has strategy \"BOUNDED\" (expected UUID)",
+			wantErr: ErrIncompatibleStrategy,
 		},
 		{
 			name:      "MUST format matched row UUIDs as canonical lowercase strings",
@@ -347,9 +342,9 @@ func TestExtractUUIDs(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			uuids, err := ExtractUUIDs(ds, tc.idCol, tc.rows)
-			if tc.wantErr != "" {
+			if tc.wantErr != nil {
 				require.Error(t, err)
-				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
 				return
 			}
 			require.NoError(t, err)

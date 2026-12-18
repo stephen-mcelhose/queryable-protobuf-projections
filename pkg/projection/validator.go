@@ -1,9 +1,9 @@
 package projection
 
 import (
+	"errors"
 	"fmt"
 	"sort"
-	"strings"
 )
 
 // CompilePlan validates a sidecar Manifest against a pure SchemaTree (fail-closed)
@@ -19,7 +19,7 @@ func CompilePlan(tree SchemaTree, manifest Manifest, reg *BijectiveRegistry) (Co
 
 func validateManifestHeader(m Manifest) error {
 	if m.Profile == "" || m.RootMessage == "" || m.Fields == nil {
-		return fmt.Errorf("manifest must define profile, root_message, and fields")
+		return fmt.Errorf("%w: manifest must define profile, root_message, and fields", ErrFailClosedViolation)
 	}
 	return nil
 }
@@ -28,7 +28,7 @@ type planCompiler struct {
 	manifest Manifest
 	reg      *BijectiveRegistry
 	untagged []string
-	errs     []string
+	errs     []error
 	used     map[string]struct{}
 	columns  []ColumnSpec
 	derived  []string
@@ -102,7 +102,7 @@ func advanceWalkContext(ctx walkContext, f SchemaField) walkContext {
 func (pc *planCompiler) recordTaggedField(ctx walkContext, f SchemaField, tag FieldTag) {
 	pc.used[ctx.protoPrefix] = struct{}{}
 	if err := validateFieldTag(ctx.protoPrefix, f, tag, pc.reg); err != nil {
-		pc.errs = append(pc.errs, err.Error())
+		pc.errs = append(pc.errs, err)
 		return
 	}
 	switch tag.Strategy {
@@ -148,40 +148,40 @@ func (pc *planCompiler) finalizeErrors() error {
 	}
 	sort.Strings(stale)
 	if len(stale) > 0 {
-		pc.errs = append(pc.errs, fmt.Sprintf("manifest contains unknown/unreachable proto paths: %v", stale))
+		pc.errs = append(pc.errs, fmt.Errorf("%w: manifest contains unknown/unreachable proto paths: %v", ErrFailClosedViolation, stale))
 	}
 	if len(pc.untagged) > 0 {
-		pc.errs = append(pc.errs, fmt.Sprintf("fail-closed violation: %d proto field(s) lack an explicit ADR-0003 EncodingStrategy: %v", len(pc.untagged), pc.untagged))
+		pc.errs = append(pc.errs, fmt.Errorf("%w: fail-closed violation: %d proto field(s) lack an explicit ADR-0003 EncodingStrategy: %v", ErrFailClosedViolation, len(pc.untagged), pc.untagged))
 	}
 	if len(pc.errs) > 0 {
-		return fmt.Errorf("%s", strings.Join(pc.errs, "\n"))
+		return errors.Join(pc.errs...)
 	}
 	return nil
 }
 
 func validateFieldTag(fpath string, f SchemaField, tag FieldTag, reg *BijectiveRegistry) error {
 	if tag.Strategy == StrategyUnspecified || tag.Strategy == "" {
-		return fmt.Errorf("field %q uses ENCODING_UNSPECIFIED (forbidden by ADR-0003 fail-closed policy)", fpath)
+		return fmt.Errorf("%w: field %q uses ENCODING_UNSPECIFIED (forbidden by ADR-0003 fail-closed policy)", ErrFailClosedViolation, fpath)
 	}
 	if !tag.Strategy.IsValid() {
-		return fmt.Errorf("field %q has invalid strategy %q", fpath, tag.Strategy)
+		return fmt.Errorf("%w: field %q has invalid strategy %q", ErrFailClosedViolation, fpath, tag.Strategy)
 	}
 	if tag.Strategy == StrategyIgnored || tag.Strategy == StrategyDerived {
 		return nil
 	}
 	if tag.Strategy == StrategyBijective {
 		if _, ok := reg.Lookup(tag.Codec); !ok {
-			return fmt.Errorf("field %q requires registered BIJECTIVE codec, got %q", fpath, tag.Codec)
+			return fmt.Errorf("%w: field %q requires registered BIJECTIVE codec, got %q", ErrCodecNotFound, fpath, tag.Codec)
 		}
 	}
 	if f.IsMessage && !f.IsWellKnown && !f.IsMap {
 		if tag.Strategy == StrategyEnum && tag.Mode == "presence_bit" {
 			return nil
 		}
-		return fmt.Errorf("message field %q cannot use leaf strategy %s (tag subfields, IGNORED, or ENUM mode=presence_bit)", fpath, tag.Strategy)
+		return fmt.Errorf("%w: message field %q cannot use leaf strategy %s (tag subfields, IGNORED, or ENUM mode=presence_bit)", ErrFailClosedViolation, fpath, tag.Strategy)
 	}
 	if f.IsMap && tag.Strategy != StrategyShreddedMap {
-		return fmt.Errorf("map field %q must use SHREDDED_MAP or IGNORED, got %s", fpath, tag.Strategy)
+		return fmt.Errorf("%w: map field %q must use SHREDDED_MAP or IGNORED, got %s", ErrFailClosedViolation, fpath, tag.Strategy)
 	}
 	return nil
 }

@@ -23,7 +23,7 @@ type EvalResult struct {
 // Fails fast when a query references an IGNORED or unknown field.
 func ValidateExpr(ds *Dataset, expr Expr) error {
 	if ds == nil {
-		return fmt.Errorf("dataset must not be nil")
+		return ErrNilDataset
 	}
 	if expr == nil {
 		return nil
@@ -33,6 +33,9 @@ func ValidateExpr(ds *Dataset, expr Expr) error {
 
 // Eval validates and evaluates a QueryAST expression against ds, returning matched 0-based row indices.
 func Eval(ds *Dataset, expr Expr) (EvalResult, error) {
+	if ds == nil {
+		return EvalResult{}, ErrNilDataset
+	}
 	if err := ValidateExpr(ds, expr); err != nil {
 		return EvalResult{}, err
 	}
@@ -73,14 +76,14 @@ func (qe *queryExecutor) execute(expr Expr) (EvalResult, error) {
 // ExtractUUIDs resolves matched row indices into canonical lowercase UUID strings from idCol.
 func ExtractUUIDs(ds *Dataset, idCol string, rows []int) ([]string, error) {
 	if ds == nil {
-		return nil, fmt.Errorf("dataset must not be nil")
+		return nil, ErrNilDataset
 	}
 	col, ok := ds.Columns[idCol]
 	if !ok {
-		return nil, fmt.Errorf("id column %q is not present in projection profile %q", idCol, ds.Profile)
+		return nil, fmt.Errorf("%w: id column %q is not present in projection profile %q", ErrFieldUnresolved, idCol, ds.Profile)
 	}
 	if col.Strategy != StrategyUUID {
-		return nil, fmt.Errorf("id column %q has strategy %q (expected UUID)", idCol, col.Strategy)
+		return nil, fmt.Errorf("%w: id column %q has strategy %q (expected UUID)", ErrIncompatibleStrategy, idCol, col.Strategy)
 	}
 	out := make([]string, len(rows))
 	for i, r := range rows {
@@ -208,13 +211,13 @@ type ColInExpr struct {
 func (e ColInExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	switch col.Strategy {
 	case StrategyBounded, StrategyEnum, StrategyUUID, StrategyBijective:
 		return nil
 	default:
-		return fmt.Errorf("field %q has strategy %q; IN filter only supported on BOUNDED, ENUM, UUID, and BIJECTIVE", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q has strategy %q; IN filter only supported on BOUNDED, ENUM, UUID, and BIJECTIVE", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 }
 
@@ -341,10 +344,10 @@ type DictPartInExpr struct {
 func (e DictPartInExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if col.Strategy != StrategyBounded && col.Strategy != StrategyEnum {
-		return fmt.Errorf("field %q strategy %q is not BOUNDED/ENUM", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q strategy %q is not BOUNDED/ENUM", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }
@@ -391,10 +394,10 @@ type BoolEqExpr struct {
 func (e BoolEqExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if len(col.Bools) == 0 {
-		return fmt.Errorf("field %q does not contain presence_bit / boolean data", e.Column)
+		return fmt.Errorf("%w: field %q does not contain presence_bit / boolean data", ErrIncompatibleStrategy, e.Column)
 	}
 	return nil
 }
@@ -421,10 +424,10 @@ type RangeExpr struct {
 func (e RangeExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if col.Strategy != StrategyTimestamp && col.Strategy != StrategyNumeric {
-		return fmt.Errorf("field %q strategy %q does not support RangeExpr", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q strategy %q does not support RangeExpr", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }
@@ -452,10 +455,10 @@ type FloatRangeExpr struct {
 func (e FloatRangeExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if col.Strategy != StrategyNumeric {
-		return fmt.Errorf("field %q strategy %q does not support float range", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q strategy %q does not support float range", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }
@@ -566,10 +569,10 @@ type MapHasKeyExpr struct {
 func (e MapHasKeyExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if col.Strategy != StrategyShreddedMap {
-		return fmt.Errorf("field %q strategy %q is not SHREDDED_MAP", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q strategy %q is not SHREDDED_MAP", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }
@@ -623,10 +626,10 @@ type MapKVExpr struct {
 func (e MapKVExpr) validate(ds *Dataset) error {
 	col, ok := ds.Columns[e.Column]
 	if !ok {
-		return fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", e.Column, ds.Profile)
+		return fmt.Errorf("%w: field %q is not present in projection profile %q", ErrFieldUnresolved, e.Column, ds.Profile)
 	}
 	if col.Strategy != StrategyShreddedMap {
-		return fmt.Errorf("field %q strategy %q is not SHREDDED_MAP", e.Column, col.Strategy)
+		return fmt.Errorf("%w: field %q strategy %q is not SHREDDED_MAP", ErrIncompatibleStrategy, e.Column, col.Strategy)
 	}
 	return nil
 }
@@ -718,11 +721,11 @@ type ChildMatchExpr struct {
 func (e ChildMatchExpr) validate(ds *Dataset) error {
 	tbl, ok := ds.Tables[e.Table]
 	if !ok {
-		return fmt.Errorf("child table %q is not present in projection profile %q (ignored or unknown)", e.Table, ds.Profile)
+		return fmt.Errorf("%w: child table %q is not present in projection profile %q", ErrTableUnresolved, e.Table, ds.Profile)
 	}
 	for _, cl := range e.Clauses {
 		if _, ok := tbl.Columns[cl.Column]; !ok {
-			return fmt.Errorf("child column %q is not present in table %q", cl.Column, e.Table)
+			return fmt.Errorf("%w: child column %q is not present in table %q", ErrFieldUnresolved, cl.Column, e.Table)
 		}
 	}
 	return nil

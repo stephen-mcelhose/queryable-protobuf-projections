@@ -1,6 +1,7 @@
 package aip160
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -91,7 +92,7 @@ func TestLexer_Tokens(t *testing.T) {
 		name      string
 		input     string
 		wantKinds []tokenKind
-		wantErr   string
+		wantErr   error
 	}
 
 	testCases := []testCase{
@@ -108,21 +109,20 @@ func TestLexer_Tokens(t *testing.T) {
 		{
 			name:    "MUST error on unexpected single exclamation point",
 			input:   `region ! "us-east"`,
-			wantErr: "unexpected '!'",
+			wantErr: ErrSyntax,
 		},
 		{
 			name:    "MUST error on unterminated string literal",
 			input:   `region = "us-east`,
-			wantErr: "unterminated string literal",
+			wantErr: ErrSyntax,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			toks, err := newLexer(tc.input).Tokenize()
-			if tc.wantErr != "" {
-				require.Error(t, err)
-				require.ErrorContains(t, err, tc.wantErr)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -142,63 +142,69 @@ func TestCompile_GuardsAndSyntaxErrors(t *testing.T) {
 		name    string
 		dataset *projection.Dataset
 		filter  string
-		wantErr string
+		wantErr error
 	}
 
 	testCases := []testCase{
 		{
-			name:    "MUST error when dataset is nil",
+			name:    "MUST error with ErrNilDataset when dataset is nil",
 			dataset: nil,
 			filter:  `region = "us-east"`,
-			wantErr: "dataset must not be nil",
+			wantErr: projection.ErrNilDataset,
 		},
 		{
-			name:    "MUST fail fast when filter references an IGNORED field",
+			name:    "MUST fail fast with ErrFieldUnresolved when filter references an IGNORED field",
 			dataset: ds,
 			filter:  `locale = "en-US"`,
-			wantErr: "field \"locale\" is not present in projection profile",
+			wantErr: projection.ErrFieldUnresolved,
 		},
 		{
-			name:    "MUST fail fast when filter references an unknown field",
+			name:    "MUST fail fast with ErrFieldUnresolved when filter references an unknown field",
 			dataset: ds,
 			filter:  `nonexistent = "val"`,
-			wantErr: "field \"nonexistent\" is not present in projection profile",
+			wantErr: projection.ErrFieldUnresolved,
 		},
 		{
-			name:    "MUST error when closing parenthesis is missing",
+			name:    "MUST error with ErrSyntax when closing parenthesis is missing",
 			dataset: ds,
 			filter:  `(region = "us-east"`,
-			wantErr: "expected ')'",
+			wantErr: ErrSyntax,
 		},
 		{
-			name:    "MUST error when comparison operator is missing",
+			name:    "MUST error with ErrSyntax when comparison operator is missing",
 			dataset: ds,
 			filter:  `region "us-east"`,
-			wantErr: "expected comparison operator",
+			wantErr: ErrSyntax,
 		},
 		{
-			name:    "MUST error when value token is missing",
+			name:    "MUST error with ErrSyntax when value token is missing",
 			dataset: ds,
 			filter:  `region =`,
-			wantErr: "expected value",
+			wantErr: ErrSyntax,
 		},
 		{
-			name:    "MUST error when boolean field receives invalid boolean literal",
+			name:    "MUST error with ErrInvalidLiteral when boolean field receives invalid boolean literal",
 			dataset: ds,
 			filter:  `deleted = "maybe"`,
-			wantErr: "expects boolean value",
+			wantErr: ErrInvalidLiteral,
 		},
 		{
-			name:    "MUST error when timestamp field receives invalid RFC3339 string",
+			name:    "MUST error with ErrInvalidLiteral when timestamp field receives invalid RFC3339 string",
 			dataset: ds,
 			filter:  `recorded_at >= "2026-99-99"`,
-			wantErr: "invalid timestamp",
+			wantErr: ErrInvalidLiteral,
 		},
 		{
-			name:    "MUST error when numeric field receives invalid float literal",
+			name:    "MUST error with ErrInvalidLiteral when numeric field receives invalid float literal",
 			dataset: ds,
 			filter:  `readings.numeric.value_primary >= "NaN_float"`,
-			wantErr: "invalid number",
+			wantErr: ErrInvalidLiteral,
+		},
+		{
+			name:    "MUST error with ErrUnsupportedOperator when map field receives non-colon operator",
+			dataset: ds,
+			filter:  `labels = "foo"`,
+			wantErr: ErrUnsupportedOperator,
 		},
 	}
 
@@ -206,7 +212,7 @@ func TestCompile_GuardsAndSyntaxErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Compile(tc.dataset, tc.filter)
 			require.Error(t, err)
-			require.ErrorContains(t, err, tc.wantErr)
+			require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
 		})
 	}
 }

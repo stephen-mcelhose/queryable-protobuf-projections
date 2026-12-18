@@ -27,7 +27,7 @@ func (c *predicateCompiler) Compile(field string, op string, valTok token) (proj
 	if expr, ok, err := c.tryChildTableColumn(field, op, valTok); ok || err != nil {
 		return expr, err
 	}
-	return nil, fmt.Errorf("field %q is not present in projection profile %q (ignored or unknown)", field, c.ds.Profile)
+	return nil, fmt.Errorf("%w: field %q is not present in projection profile %q", projection.ErrFieldUnresolved, field, c.ds.Profile)
 }
 
 func (c *predicateCompiler) tryRootColumn(field, op string, valTok token) (projection.Expr, bool, error) {
@@ -81,7 +81,7 @@ func compileRootColumnPredicate(field string, col projection.ColumnValue, op str
 
 func compileMapHasKey(field, op, key string) (projection.Expr, error) {
 	if op != ":" {
-		return nil, fmt.Errorf("shredded map field %q requires ':' operator (got %q)", field, op)
+		return nil, fmt.Errorf("%w: shredded map field %q requires ':' operator (got %q)", ErrUnsupportedOperator, field, op)
 	}
 	return projection.MapHasKeyExpr{Column: field, Keys: []string{key}}, nil
 }
@@ -89,7 +89,7 @@ func compileMapHasKey(field, op, key string) (projection.Expr, error) {
 func compileTimestampPredicate(field, op, raw string) (projection.Expr, error) {
 	us, err := projection.ParseISO8601Micros(raw)
 	if err != nil {
-		return nil, fmt.Errorf("field %q invalid timestamp %q: %w", field, raw, err)
+		return nil, fmt.Errorf("%w: field %q invalid timestamp %q: %w", ErrInvalidLiteral, field, raw, err)
 	}
 	return compileTimestampRange(field, op, us)
 }
@@ -97,7 +97,7 @@ func compileTimestampPredicate(field, op, raw string) (projection.Expr, error) {
 func compileNumericPredicate(field, op, raw string) (projection.Expr, error) {
 	f, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
-		return nil, fmt.Errorf("field %q invalid number %q: %w", field, raw, err)
+		return nil, fmt.Errorf("%w: field %q invalid number %q: %w", ErrInvalidLiteral, field, raw, err)
 	}
 	return compileNumericRange(field, op, f)
 }
@@ -121,7 +121,7 @@ func compileMapKeyPredicate(mapCol string, key string, op string, valTok token) 
 	case "!=":
 		return projection.NotExpr{Inner: projection.MapKVExpr{Column: mapCol, Key: key, Value: valTok.val}}, nil
 	default:
-		return nil, fmt.Errorf("map key %q.%q does not support operator %q", mapCol, key, op)
+		return nil, fmt.Errorf("%w: map key %q.%q does not support operator %q", ErrUnsupportedOperator, mapCol, key, op)
 	}
 }
 
@@ -137,7 +137,7 @@ func compileChildTablePredicate(tblName string, field string, col projection.Col
 	case ":":
 		return matchChildRowSubstr(tblName, field, valTok.val), nil
 	default:
-		return nil, fmt.Errorf("child field %q does not support operator %q", field, op)
+		return nil, fmt.Errorf("%w: child field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 }
 
@@ -158,7 +158,7 @@ func matchChildRowSubstr(tblName, field, val string) projection.Expr {
 func compileChildNumericPredicate(tblName, field, op, rawVal string) (projection.Expr, error) {
 	f, err := strconv.ParseFloat(rawVal, 64)
 	if err != nil {
-		return nil, fmt.Errorf("child field %q invalid number %q: %w", field, rawVal, err)
+		return nil, fmt.Errorf("%w: child field %q invalid number %q: %w", ErrInvalidLiteral, field, rawVal, err)
 	}
 	switch op {
 	case "=":
@@ -188,7 +188,7 @@ func buildChildFloatRangeClause(field, op string, f float64) (projection.ChildCl
 	case "<":
 		cl.Upper, cl.UpperInclusive = &f, false
 	default:
-		return projection.ChildClause{}, fmt.Errorf("child numeric field %q does not support operator %q", field, op)
+		return projection.ChildClause{}, fmt.Errorf("%w: child numeric field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 	return cl, nil
 }
@@ -196,7 +196,7 @@ func buildChildFloatRangeClause(field, op string, f float64) (projection.ChildCl
 func compileBoolPredicate(field, op, raw string) (projection.Expr, error) {
 	b, err := strconv.ParseBool(strings.ToLower(raw))
 	if err != nil {
-		return nil, fmt.Errorf("field %q expects boolean value, got %q", field, raw)
+		return nil, fmt.Errorf("%w: field %q expects boolean value, got %q", ErrInvalidLiteral, field, raw)
 	}
 	switch op {
 	case "=":
@@ -204,7 +204,7 @@ func compileBoolPredicate(field, op, raw string) (projection.Expr, error) {
 	case "!=":
 		return projection.BoolEqExpr{Column: field, Value: !b}, nil
 	default:
-		return nil, fmt.Errorf("boolean field %q does not support operator %q", field, op)
+		return nil, fmt.Errorf("%w: boolean field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 }
 
@@ -215,7 +215,7 @@ func compileEquality(field string, op string, val string) (projection.Expr, erro
 	case "!=":
 		return projection.NotExpr{Inner: projection.ColInExpr{Column: field, Values: []string{val}}}, nil
 	default:
-		return nil, fmt.Errorf("field %q does not support operator %q", field, op)
+		return nil, fmt.Errorf("%w: field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 }
 
@@ -234,7 +234,7 @@ func compileTimestampRange(field string, op string, v int64) (projection.Expr, e
 	case "<":
 		return projection.RangeExpr{Column: field, Upper: &v, UpperInclusive: false}, nil
 	default:
-		return nil, fmt.Errorf("timestamp field %q does not support operator %q", field, op)
+		return nil, fmt.Errorf("%w: timestamp field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 }
 
@@ -253,6 +253,6 @@ func compileNumericRange(field string, op string, v float64) (projection.Expr, e
 	case "<":
 		return projection.FloatRangeExpr{Column: field, Upper: &v, UpperInclusive: false}, nil
 	default:
-		return nil, fmt.Errorf("numeric field %q does not support operator %q", field, op)
+		return nil, fmt.Errorf("%w: numeric field %q does not support operator %q", ErrUnsupportedOperator, field, op)
 	}
 }

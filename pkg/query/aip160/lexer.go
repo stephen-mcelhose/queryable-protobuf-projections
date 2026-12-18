@@ -95,7 +95,7 @@ func (l *lexer) scanNotEquals() (token, error) {
 		l.pos += 2
 		return token{kind: tokOp, val: "!=", pos: pos}, nil
 	}
-	return token{}, fmt.Errorf("unexpected '!' at position %d (expected '!=')", pos)
+	return token{}, fmt.Errorf("%w: unexpected '!' at position %d (expected '!=')", ErrSyntax, pos)
 }
 
 func (l *lexer) scanComparisonOp() token {
@@ -128,7 +128,7 @@ func (l *lexer) scanQuotedString() (token, error) {
 		sb.WriteByte(l.input[l.pos])
 		l.pos++
 	}
-	return token{}, fmt.Errorf("unterminated string literal starting at position %d", start)
+	return token{}, fmt.Errorf("%w: unterminated string literal starting at position %d", ErrSyntax, start)
 }
 
 func (l *lexer) scanMinusOrNumber() token {
@@ -150,7 +150,7 @@ func (l *lexer) scanIdent() (token, error) {
 		l.pos++
 	}
 	if l.pos == start {
-		return token{}, fmt.Errorf("unexpected character %q at position %d", l.input[start], start)
+		return token{}, fmt.Errorf("%w: unexpected character %q at position %d", ErrSyntax, l.input[start], start)
 	}
 	return token{kind: tokIdent, val: l.input[start:l.pos], pos: start}, nil
 }
