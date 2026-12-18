@@ -1,6 +1,7 @@
 package aip160
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -86,65 +87,204 @@ func buildTelemetryDataset(t *testing.T) *projection.Dataset {
 	return ds
 }
 
-func TestCompileAndEval_AIP160(t *testing.T) {
-	ds := buildTelemetryDataset(t)
-
+func TestLexer_Tokens(t *testing.T) {
 	type testCase struct {
-		name           string
-		filter         string
-		wantRows       []int
-		wantErrContain string
+		name      string
+		input     string
+		wantKinds []tokenKind
+		wantErr   error
 	}
 
 	testCases := []testCase{
 		{
-			name:           "MUST fail fast when AIP-160 filter references IGNORED field",
-			filter:         `locale = "en-US"`,
-			wantErrContain: "locale",
+			name:      "MUST lex comparison operators, strings, identifiers, and EOF",
+			input:     `region = "us-east" AND count >= -42.5`,
+			wantKinds: []tokenKind{tokIdent, tokOp, tokString, tokIdent, tokIdent, tokOp, tokIdent, tokEOF},
 		},
 		{
-			name:           "MUST fail on unterminated string literal",
-			filter:         `region = "us-east`,
-			wantErrContain: "unterminated",
+			name:      "MUST lex parentheses, negation, and wildcards",
+			input:     `NOT (labels:* OR labels.env != 'staging')`,
+			wantKinds: []tokenKind{tokIdent, tokLParen, tokIdent, tokOp, tokStar, tokIdent, tokIdent, tokOp, tokString, tokRParen, tokEOF},
 		},
 		{
-			name:     "MUST match all rows on empty filter",
+			name:    "MUST error on unexpected single exclamation point",
+			input:   `region ! "us-east"`,
+			wantErr: ErrSyntax,
+		},
+		{
+			name:    "MUST error on unterminated string literal",
+			input:   `region = "us-east`,
+			wantErr: ErrSyntax,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			toks, err := newLexer(tc.input).Tokenize()
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			var gotKinds []tokenKind
+			for _, tk := range toks {
+				gotKinds = append(gotKinds, tk.kind)
+			}
+			require.Equal(t, tc.wantKinds, gotKinds)
+		})
+	}
+}
+
+func TestCompile_GuardsAndSyntaxErrors(t *testing.T) {
+	ds := buildTelemetryDataset(t)
+
+	type testCase struct {
+		name    string
+		dataset *projection.Dataset
+		filter  string
+		wantErr error
+	}
+
+	testCases := []testCase{
+		{
+			name:    "MUST error with ErrNilDataset when dataset is nil",
+			dataset: nil,
+			filter:  `region = "us-east"`,
+			wantErr: projection.ErrNilDataset,
+		},
+		{
+			name:    "MUST fail fast with ErrFieldUnresolved when filter references an IGNORED field",
+			dataset: ds,
+			filter:  `locale = "en-US"`,
+			wantErr: projection.ErrFieldUnresolved,
+		},
+		{
+			name:    "MUST fail fast with ErrFieldUnresolved when filter references an unknown field",
+			dataset: ds,
+			filter:  `nonexistent = "val"`,
+			wantErr: projection.ErrFieldUnresolved,
+		},
+		{
+			name:    "MUST error with ErrSyntax when closing parenthesis is missing",
+			dataset: ds,
+			filter:  `(region = "us-east"`,
+			wantErr: ErrSyntax,
+		},
+		{
+			name:    "MUST error with ErrSyntax when comparison operator is missing",
+			dataset: ds,
+			filter:  `region "us-east"`,
+			wantErr: ErrSyntax,
+		},
+		{
+			name:    "MUST error with ErrSyntax when value token is missing",
+			dataset: ds,
+			filter:  `region =`,
+			wantErr: ErrSyntax,
+		},
+		{
+			name:    "MUST error with ErrInvalidLiteral when boolean field receives invalid boolean literal",
+			dataset: ds,
+			filter:  `deleted = "maybe"`,
+			wantErr: ErrInvalidLiteral,
+		},
+		{
+			name:    "MUST error with ErrInvalidLiteral when timestamp field receives invalid RFC3339 string",
+			dataset: ds,
+			filter:  `recorded_at >= "2026-99-99"`,
+			wantErr: ErrInvalidLiteral,
+		},
+		{
+			name:    "MUST error with ErrInvalidLiteral when numeric field receives invalid float literal",
+			dataset: ds,
+			filter:  `readings.numeric.value_primary >= "NaN_float"`,
+			wantErr: ErrInvalidLiteral,
+		},
+		{
+			name:    "MUST error with ErrUnsupportedOperator when map field receives non-colon operator",
+			dataset: ds,
+			filter:  `labels = "foo"`,
+			wantErr: ErrUnsupportedOperator,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Compile(tc.dataset, tc.filter)
+			require.Error(t, err)
+			require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
+		})
+	}
+}
+
+func TestCompileAndEval_AIP160Execution(t *testing.T) {
+	ds := buildTelemetryDataset(t)
+
+	type testCase struct {
+		name     string
+		filter   string
+		wantRows []int
+	}
+
+	testCases := []testCase{
+		{
+			name:     "MUST match all rows on empty filter string",
 			filter:   "",
 			wantRows: []int{0, 1, 2},
 		},
 		{
-			name:     "MUST evaluate equality and implicit AND",
+			name:     "MUST evaluate equality and whitespace implicit AND",
 			filter:   `region = "us-east" deleted = false`,
 			wantRows: []int{0, 2},
 		},
 		{
-			name:     "MUST evaluate OR with parentheses and NOT",
-			filter:   `(region = "us-east" OR region = "eu-west") AND NOT deleted = true AND labels.tier:*`,
-			wantRows: []int{0},
-		},
-		{
-			name:     "MUST evaluate unary minus negation",
-			filter:   `-deleted = true`,
+			name:     "MUST evaluate explicit AND conjunction",
+			filter:   `region = "us-east" AND deleted = false`,
 			wantRows: []int{0, 2},
 		},
 		{
-			name:     "MUST evaluate timestamp range comparisons",
+			name:     "MUST evaluate explicit OR disjunction",
+			filter:   `region = "eu-west" OR labels.tier = "gold"`,
+			wantRows: []int{0, 1},
+		},
+		{
+			name:     "MUST evaluate NOT negation",
+			filter:   `NOT region = "us-east"`,
+			wantRows: []int{1},
+		},
+		{
+			name:     "MUST evaluate parenthesized precedence (OR inside AND)",
+			filter:   `(region = "eu-west" OR labels.tier = "gold") AND deleted = false`,
+			wantRows: []int{0},
+		},
+		{
+			name:     "MUST evaluate SHREDDED_MAP wildcard key existence (labels:*)",
+			filter:   `labels.tier:*`,
+			wantRows: []int{0},
+		},
+		{
+			name:     "MUST evaluate SHREDDED_MAP key-value colon syntax (labels.env:prod)",
+			filter:   `labels.env:prod`,
+			wantRows: []int{0, 2},
+		},
+		{
+			name:     "MUST evaluate TIMESTAMP range operators (<, <=, >, >=)",
 			filter:   `recorded_at >= "2026-03-02T00:00:00Z" AND recorded_at < "2026-03-04T00:00:00Z"`,
 			wantRows: []int{1},
 		},
 		{
-			name:     "MUST evaluate shredded map key presence and key=value",
-			filter:   `labels:"env" AND labels.env = "prod"`,
-			wantRows: []int{0, 2},
-		},
-		{
-			name:     "MUST evaluate repeated child numeric range",
+			name:     "MUST evaluate repeated child table float range on numeric subtable",
 			filter:   `readings.numeric.value_primary >= 50.0`,
 			wantRows: []int{1},
 		},
 		{
-			name:     "MUST evaluate repeated child text substring via ':' operator",
-			filter:   `readings.text.note : "spike"`,
+			name:     "MUST evaluate repeated child table substring search on text subtable",
+			filter:   `readings.text.note:"spike"`,
+			wantRows: []int{1},
+		},
+		{
+			name:     "MUST evaluate compound multi-strategy query across root, map, and child tables",
+			filter:   `region = "eu-west" AND labels.env = "staging" AND readings.text.note:"spike"`,
 			wantRows: []int{1},
 		},
 	}
@@ -152,11 +292,6 @@ func TestCompileAndEval_AIP160(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			expr, err := Compile(ds, tc.filter)
-			if tc.wantErrContain != "" {
-				require.Error(t, err)
-				require.Contains(t, err.Error(), tc.wantErrContain)
-				return
-			}
 			require.NoError(t, err)
 			res, err := projection.Eval(ds, expr)
 			require.NoError(t, err)

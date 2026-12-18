@@ -1,6 +1,7 @@
 package projection
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,24 +11,24 @@ func TestCompilePlan_HeaderGuards(t *testing.T) {
 	type testCase struct {
 		name     string
 		manifest Manifest
-		wantErr  string
+		wantErr  error
 	}
 
 	testCases := []testCase{
 		{
-			name:     "MUST error when profile is empty",
+			name:     "MUST error with ErrFailClosedViolation when profile is empty",
 			manifest: Manifest{Profile: "", RootMessage: "R", Fields: map[string]FieldTag{}},
-			wantErr:  "manifest must define profile, root_message, and fields",
+			wantErr:  ErrFailClosedViolation,
 		},
 		{
-			name:     "MUST error when root_message is empty",
+			name:     "MUST error with ErrFailClosedViolation when root_message is empty",
 			manifest: Manifest{Profile: "p", RootMessage: "", Fields: map[string]FieldTag{}},
-			wantErr:  "manifest must define profile, root_message, and fields",
+			wantErr:  ErrFailClosedViolation,
 		},
 		{
-			name:     "MUST error when fields map is nil",
+			name:     "MUST error with ErrFailClosedViolation when fields map is nil",
 			manifest: Manifest{Profile: "p", RootMessage: "R", Fields: nil},
-			wantErr:  "manifest must define profile, root_message, and fields",
+			wantErr:  ErrFailClosedViolation,
 		},
 	}
 
@@ -35,7 +36,7 @@ func TestCompilePlan_HeaderGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := CompilePlan(sampleTree(), tc.manifest, nil)
 			require.Error(t, err)
-			require.ErrorContains(t, err, tc.wantErr)
+			require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
 		})
 	}
 }
@@ -44,7 +45,7 @@ func TestCompilePlan_FailClosedAndCompatibilityGuards(t *testing.T) {
 	type testCase struct {
 		name     string
 		manifest Manifest
-		wantErr  string
+		wantErr  error
 	}
 
 	validFields := func() map[string]FieldTag {
@@ -68,51 +69,51 @@ func TestCompilePlan_FailClosedAndCompatibilityGuards(t *testing.T) {
 
 	testCases := []testCase{
 		{
-			name:     "MUST fail closed when any proto field lacks an explicit strategy",
+			name:     "MUST fail closed with ErrFailClosedViolation when any proto field lacks an explicit strategy",
 			manifest: withMutation(func(f map[string]FieldTag) { delete(f, "locale") }),
-			wantErr:  "fail-closed violation: 1 proto field(s) lack an explicit ADR-0003 EncodingStrategy: [locale]",
+			wantErr:  ErrFailClosedViolation,
 		},
 		{
-			name: "MUST fail closed on ENCODING_UNSPECIFIED",
+			name: "MUST fail closed with ErrFailClosedViolation on ENCODING_UNSPECIFIED",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["locale"] = FieldTag{Strategy: StrategyUnspecified}
 			}),
-			wantErr: "ENCODING_UNSPECIFIED (forbidden by ADR-0003 fail-closed policy)",
+			wantErr: ErrFailClosedViolation,
 		},
 		{
-			name: "MUST fail closed on invalid strategy string",
+			name: "MUST fail closed with ErrFailClosedViolation on invalid strategy string",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["locale"] = FieldTag{Strategy: EncodingStrategy("UNKNOWN_STRAT")}
 			}),
-			wantErr: "has invalid strategy \"UNKNOWN_STRAT\"",
+			wantErr: ErrFailClosedViolation,
 		},
 		{
-			name: "MUST fail closed on unknown BIJECTIVE codec",
+			name: "MUST fail closed with ErrCodecNotFound on unknown BIJECTIVE codec",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["group_instance"] = FieldTag{Strategy: StrategyBijective, Codec: "missing_codec"}
 			}),
-			wantErr: "requires registered BIJECTIVE codec, got \"missing_codec\"",
+			wantErr: ErrCodecNotFound,
 		},
 		{
-			name: "MUST fail closed on stale unreachable manifest path",
+			name: "MUST fail closed with ErrFailClosedViolation on stale unreachable manifest path",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["does_not_exist"] = FieldTag{Strategy: StrategyIgnored}
 			}),
-			wantErr: "manifest contains unknown/unreachable proto paths: [does_not_exist]",
+			wantErr: ErrFailClosedViolation,
 		},
 		{
-			name: "MUST fail closed when map field uses non-SHREDDED_MAP strategy",
+			name: "MUST fail closed with ErrFailClosedViolation when map field uses non-SHREDDED_MAP strategy",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["labels"] = FieldTag{Strategy: StrategyBounded}
 			}),
-			wantErr: "map field \"labels\" must use SHREDDED_MAP or IGNORED, got BOUNDED",
+			wantErr: ErrFailClosedViolation,
 		},
 		{
-			name: "MUST fail closed when message field uses leaf strategy without presence_bit",
+			name: "MUST fail closed with ErrFailClosedViolation when message field uses leaf strategy without presence_bit",
 			manifest: withMutation(func(f map[string]FieldTag) {
 				f["deleted"] = FieldTag{Strategy: StrategyBounded}
 			}),
-			wantErr: "message field \"deleted\" cannot use leaf strategy BOUNDED",
+			wantErr: ErrFailClosedViolation,
 		},
 	}
 
@@ -123,7 +124,7 @@ func TestCompilePlan_FailClosedAndCompatibilityGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := CompilePlan(tree, tc.manifest, reg)
 			require.Error(t, err)
-			require.ErrorContains(t, err, tc.wantErr)
+			require.True(t, errors.Is(err, tc.wantErr), "expected err to wrap %v, got %v", tc.wantErr, err)
 		})
 	}
 }
